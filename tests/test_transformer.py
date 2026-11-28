@@ -24,7 +24,15 @@ from multi_timescale_transformer import (
     train,
 )
 from multi_timescale_transformer.cli import compare_runs_main, parse_recurrent_layers, test_main, train_main
-from multi_timescale_transformer.colab_runner import bundle_project
+from multi_timescale_transformer.colab_runner import (
+    EXIT_SENTINEL,
+    _exec_remote,
+    _provision_session,
+    bundle_project,
+    parse_gpu_list,
+    prepare_attempt_cmd,
+)
+from multi_timescale_transformer.colab_runner import main as colab_run_main
 from multi_timescale_transformer.hub import _CREATED_REPOS
 from multi_timescale_transformer.transformer import (
     TemporalGate,
@@ -497,6 +505,148 @@ class TestMultiStreamTransformer(unittest.TestCase):
         gates = measure_stream_gates(model, test_data, batch_size=2)
         self.assertEqual(gates.shape, (4,))
         self.assertTrue(((gates > 0) & (gates < 1)).all())
+
+    def test_colab_runner_gpu_parsing_and_retry_cmd(self) -> None:
+        self.assertEqual(parse_gpu_list("A100"), ["A100"])
+        self.assertEqual(parse_gpu_list("a100, L4, a100, h100"), ["A100", "L4", "H100"])
+        self.assertEqual(parse_gpu_list("none"), ["none"])
+        with self.assertRaises(ValueError):
+            parse_gpu_list("V100")
+        with self.assertRaises(ValueError):
+            parse_gpu_list(" , ")
+
+        base_cmd = ["train", "--hf-repo", "user/mst-runs"]
+        self.assertEqual(prepare_attempt_cmd(base_cmd, 1), base_cmd)
+        self.assertEqual(prepare_attempt_cmd(base_cmd, 2), [*base_cmd, "--resume-hf"])
+        self.assertEqual(
+            prepare_attempt_cmd(["train", "--hf-repo=user/mst-runs", "--resume-hf"], 2),
+            ["train", "--hf-repo=user/mst-runs", "--resume-hf"],
+        )
+        self.assertEqual(
+            prepare_attempt_cmd(["prepare-data", "--hf-repo", "user/mst-data"], 2),
+            ["prepare-data", "--hf-repo", "user/mst-data"],
+        )
+
+    def test_colab_runner_wait_and_gpu_fallback(self) -> None:
+        import subprocess
+
+        err = subprocess.CalledProcessError(1, ["colab", "new"])
+
+        # Fallback without --wait: A100 fails, L4 succeeds immediately without sleeping
+        with (
+            patch("multi_timescale_transformer.colab_runner._run_colab", side_effect=[err, None]) as mock_colab,
+            patch("multi_timescale_transformer.colab_runner.time.sleep") as mock_sleep,
+        ):
+            gpu = _provision_session("s1", ["A100", "L4"], high_mem=False, wait=False, retry_interval=10.0)
+            self.assertEqual(gpu, "L4")
+            self.assertEqual(mock_colab.call_count, 2)
+            self.assertEqual(mock_colab.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
+            mock_sleep.assert_not_called()
+
+        # Polling with --wait: round 1 fails both GPUs -> sleeps -> round 2 succeeds on A100
+        with (
+            patch("multi_timescale_transformer.colab_runner._run_colab", side_effect=[err, err, None]) as mock_colab,
+            patch("multi_timescale_transformer.colab_runner.time.sleep") as mock_sleep,
+        ):
+            gpu = _provision_session("s1", ["A100", "L4"], high_mem=True, wait=True, retry_interval=30.0)
+            self.assertEqual(gpu, "A100")
+            self.assertEqual(mock_colab.call_count, 3)
+            mock_sleep.assert_called_once_with(30.0)
+
+    def test_colab_runner_exec_remote_sentinel(self) -> None:
+        def make_proc(lines: list[str], rc: int = 0) -> MagicMock:
+            p = MagicMock()
+            p.stdout = iter(lines)
+            p.wait.return_value = rc
+            return p
+
+        with patch(
+            "multi_timescale_transformer.colab_runner.subprocess.Popen",
+            return_value=make_proc(["training...\n", f"{EXIT_SENTINEL}0\n"], rc=0),
+        ):
+            self.assertEqual(_exec_remote("s", Path("r.py"), ["train"], timeout=0.0), 0)
+
+        with patch(
+            "multi_timescale_transformer.colab_runner.subprocess.Popen",
+            return_value=make_proc(["ValueError: bad\n", f"{EXIT_SENTINEL}2\n"], rc=0),
+        ):
+            self.assertEqual(_exec_remote("s", Path("r.py"), ["train"], timeout=0.0), 2)
+
+        with patch(
+            "multi_timescale_transformer.colab_runner.subprocess.Popen",
+            return_value=make_proc(["step 100\n", "RuntimeError: Connection was lost.\n"], rc=1),
+        ):
+            self.assertIsNone(_exec_remote("s", Path("r.py"), ["train"], timeout=0.0))
+
+    def test_colab_runner_auto_resume_and_fail_fast(self) -> None:
+        # Disconnect on attempt 1 -> auto-resume succeeds on attempt 2 with --resume-hf added
+        seen_cmds: list[list[str]] = []
+
+        def fake_exec(_session: str, _runner: Path, cmd: list[str], *, timeout: float) -> int | None:
+            seen_cmds.append(list(cmd))
+            return None if len(seen_cmds) == 1 else 0
+
+        with (
+            patch("multi_timescale_transformer.colab_runner._run_colab") as mock_colab,
+            patch("multi_timescale_transformer.colab_runner._exec_remote", side_effect=fake_exec),
+            patch("multi_timescale_transformer.colab_runner.time.sleep") as mock_sleep,
+        ):
+            colab_run_main(
+                [
+                    "--gpu",
+                    "A100,L4",
+                    "--auto-resume",
+                    "--retry-interval",
+                    "5",
+                    "--no-hf-token",
+                    "--",
+                    "train",
+                    "--hf-repo",
+                    "user/mst-runs",
+                ]
+            )
+            self.assertEqual(seen_cmds[0], ["train", "--hf-repo", "user/mst-runs"])
+            self.assertEqual(seen_cmds[1], ["train", "--hf-repo", "user/mst-runs", "--resume-hf"])
+            mock_sleep.assert_called_once_with(5.0)
+            stop_calls = [c for c in mock_colab.call_args_list if c.args[0][0] == "stop"]
+            self.assertEqual(len(stop_calls), 2)
+
+        # Deterministic non-zero remote exit fails fast without retrying
+        with (
+            patch("multi_timescale_transformer.colab_runner._run_colab"),
+            patch("multi_timescale_transformer.colab_runner._exec_remote", return_value=2) as mock_exec,
+            patch("multi_timescale_transformer.colab_runner.time.sleep") as mock_sleep,
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                colab_run_main(["--auto-resume", "--no-hf-token", "--", "train", "--hf-repo", "user/mst-runs"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertEqual(mock_exec.call_count, 1)
+            mock_sleep.assert_not_called()
+
+        # --max-restarts stops after N restarts
+        with (
+            patch("multi_timescale_transformer.colab_runner._run_colab"),
+            patch("multi_timescale_transformer.colab_runner._exec_remote", return_value=None) as mock_exec,
+            patch("multi_timescale_transformer.colab_runner.time.sleep") as mock_sleep,
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                colab_run_main(
+                    [
+                        "--auto-resume",
+                        "--max-restarts",
+                        "1",
+                        "--retry-interval",
+                        "5",
+                        "--no-hf-token",
+                        "--",
+                        "train",
+                        "--hf-repo",
+                        "user/mst-runs",
+                    ]
+                )
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(mock_exec.call_count, 2)
+            mock_sleep.assert_called_once_with(5.0)
 
 
 if __name__ == "__main__":

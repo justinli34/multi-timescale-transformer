@@ -55,20 +55,20 @@ uv run colab-run --gpu none --high-mem -- prepare-data --out-dir /content/data -
 *(Other options: `--preset fineweb` for 100% FineWeb-Edu, or `--train-tokens 5000000000 --hf-subdir mix-5b` for a 5B shard.)*
 
 ### Step 2: Pretrain the 3 Parameter-Matched 125M Models on Colab A100
-Each command pulls `mix-3b` from HF Hub, syncs `latest.pt`, `best.pt`, and `metrics.jsonl` back to `<hf-user>/mst-runs/<run_name>/` every 1,000 steps, and auto-resumes from HF if re-run after a disconnect (`--resume-hf`):
+Each command pulls `mix-3b` from HF Hub, syncs `latest.pt`, `best.pt`, and `metrics.jsonl` back to `<hf-user>/mst-runs/<run_name>/` every 1,000 steps, and auto-resumes from HF if re-run after a disconnect (`--resume-hf`). Pass `--wait` to poll through `503` capacity gaps, `--gpu A100,L4` for fallback priority, and `--auto-resume` to automatically recover from mid-run Colab preemptions or WebSocket drops until training finishes:
 
 ```bash
 # 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
-uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --resume-hf
+uv run colab-run --gpu A100 --auto-resume -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --resume-hf
 
 # 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
-uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/mhc_only --recurrent-layers none --resume-hf
+uv run colab-run --gpu A100 --auto-resume -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/mhc_only --recurrent-layers none --resume-hf
 
 # 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
-uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --resume-hf
+uv run colab-run --gpu A100 --auto-resume -- train --data-dir /content/data --hf-data-repo <hf-user>/mst-data --hf-data-subdir mix-3b --hf-repo <hf-user>/mst-runs --checkpoint-dir /content/ckpts/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --resume-hf
 ```
 
-*(Additional variants/flags: `--recurrent-layers all` for all-layer recurrence, `--grad-checkpointing` to reduce VRAM, `--optimizer adamw` for pure AdamW, or `--resume checkpoints/<run>/latest.pt` for local resume.)*
+*(Additional variants/flags: `--gpu A100,L4` for GPU fallback order, `--retry-interval 120` / `--max-restarts N` to tune `colab-run` polling and restarts, `--recurrent-layers all` for all-layer recurrence, `--grad-checkpointing` to reduce VRAM, `--optimizer adamw` for pure AdamW, or `--resume checkpoints/<run>/latest.pt` for local resume.)*
 
 ### Step 3: Evaluate, Inspect Gate Dynamics & Compare Runs
 Pull checkpoints or `metrics.jsonl` from HF Hub anytime (locally on your GPU or on Colab):
