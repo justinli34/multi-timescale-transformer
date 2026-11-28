@@ -16,6 +16,8 @@ dependencies = [
 prepare-data = "multi_timescale_transformer.cli:prepare_data_main"
 train = "multi_timescale_transformer.cli:train_main"
 test = "multi_timescale_transformer.cli:test_main"
+compare-runs = "multi_timescale_transformer.cli:compare_runs_main"
+colab-run = "multi_timescale_transformer.colab_runner:main"
 
 [build-system]
 requires = ["uv_build>=0.12.10,<0.13.0"]

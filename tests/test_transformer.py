@@ -22,7 +22,8 @@ from multi_timescale_transformer import (
     push_run_files,
     train,
 )
-from multi_timescale_transformer.cli import parse_recurrent_layers, test_main, train_main
+from multi_timescale_transformer.cli import compare_runs_main, parse_recurrent_layers, test_main, train_main
+from multi_timescale_transformer.colab_runner import bundle_project
 from multi_timescale_transformer.hub import _CREATED_REPOS
 from multi_timescale_transformer.transformer import (
     TemporalGate,
@@ -427,6 +428,22 @@ class TestMultiStreamTransformer(unittest.TestCase):
                     [op.path_in_repo for op in run_ops],
                     ["multistream_mid/latest.pt", "multistream_mid/best.pt", "multistream_mid/metrics.jsonl"],
                 )
+
+    def test_compare_runs_and_bundle_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            log_path = d / "run_a.jsonl"
+            log_path.write_text(
+                '{"step": 25, "tokens_seen": 1000, "wall_time_s": 5.0, "train_loss": 5.0, "tok_per_sec": 50000}\n'
+                '{"step": 50, "tokens_seen": 2000, "wall_time_s": 8.0, "train_loss": 4.2, "val_loss": 4.1, '
+                '"tok_per_sec": 100000, "stream_gates_mean": [0.2, 0.5, 0.8, 0.9]}\n',
+                encoding="utf-8",
+            )
+            compare_runs_main([str(log_path)])
+
+            zip_path = bundle_project(Path(__file__).resolve().parent.parent, d / "pkg.zip")
+            self.assertTrue(zip_path.exists())
+            self.assertGreater(zip_path.stat().st_size, 1000)
 
     def test_train_and_eval_smoke(self) -> None:
         torch.manual_seed(3)

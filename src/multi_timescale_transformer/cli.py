@@ -301,3 +301,32 @@ def test_main(argv: list[str] | None = None) -> None:
         )
         print("\n--- Sample ---")
         print(enc.decode(out[0].tolist()), flush=True)
+
+
+def compare_runs_main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Summarize and compare one or more metrics.jsonl training logs.")
+    parser.add_argument("files", nargs="+", type=Path, help="Paths to metrics.jsonl files.")
+    args = parser.parse_args(argv)
+
+    print(
+        f"{'run':22s} | {'steps':>6s} | {'tokens':>8s} | {'wall':>7s} | {'tok/s':>9s} | {'best val':>8s} | {'final val':>9s} | gates"
+    )
+    print("-" * 104)
+    for path in args.files:
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not records:
+            continue
+        last = records[-1]
+        evals = [r for r in records if "val_loss" in r]
+        best_val = min(r["val_loss"] for r in evals) if evals else float("nan")
+        final_val = evals[-1]["val_loss"] if evals else float("nan")
+        # Skip first log interval (includes torch.compile warmup) when computing steady tok/s
+        steady = [r["tok_per_sec"] for r in records[1:]] if len(records) > 1 else [last["tok_per_sec"]]
+        avg_tps = sum(steady) / len(steady)
+        gates = evals[-1].get("stream_gates_mean") if evals else None
+        gates_str = "[" + ", ".join(f"{g:.2f}" for g in gates) + "]" if gates else "-"
+        label = path.stem if path.stem != "metrics" else path.parent.name
+        print(
+            f"{label:22s} | {last['step']:6d} | {last['tokens_seen'] / 1e6:7.2f}M | "
+            f"{last['wall_time_s']:6.1f}s | {avg_tps:9,.0f} | {best_val:8.4f} | {final_val:9.4f} | {gates_str}"
+        )
