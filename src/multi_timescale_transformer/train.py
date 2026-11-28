@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -210,8 +209,7 @@ def pretrain(
         print(f"Resumed from {resume_from} at step {start_step} (best val loss {best_val_loss:.4f})", flush=True)
 
     run_model: nn.Module = compile_model(model) if compile else model
-    rng = np.random.default_rng(seed + start_step)
-    prefetcher = BatchPrefetcher(train_dataset, batch_size, seq_len, device, rng)
+    prefetcher = BatchPrefetcher(train_dataset, batch_size, seq_len, device, start_offset=tokens_seen)
     metrics_path = checkpoint_dir / "metrics.jsonl"
 
     train_config = {

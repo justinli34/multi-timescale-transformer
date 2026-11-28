@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from multi_timescale_transformer import (
+    BatchPrefetcher,
     MultiStreamTransformer,
     TokenDataset,
     evaluate,
@@ -445,6 +446,25 @@ class TestMultiStreamTransformer(unittest.TestCase):
             zip_path = bundle_project(Path(__file__).resolve().parent.parent, d / "pkg.zip")
             self.assertTrue(zip_path.exists())
             self.assertGreater(zip_path.stat().st_size, 1000)
+
+    def test_sequential_prefetcher_cursor_and_wrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = Path(tmp) / "train.bin"
+            np.arange(100, dtype=np.uint16).tofile(shard)
+            with TokenDataset(shard) as ds:
+                # 2x16 = 32 tokens per micro-batch; test resume offset and clean wrap around 100
+                p = BatchPrefetcher(ds, batch_size=2, seq_len=16, device=torch.device("cpu"), start_offset=64)
+                x0, y0 = p.next()
+                self.assertEqual(x0[0, 0].item(), 64)
+                self.assertEqual(y0[0, 0].item(), 65)
+                self.assertEqual(x0[1, -1].item(), 95)
+                self.assertEqual(y0[1, -1].item(), 96)
+
+                # Next batch starts at 96 and wraps cleanly to 0..27
+                x1, y1 = p.next()
+                self.assertEqual(x1[0, 0].item(), 96)
+                self.assertEqual(x1[0, 4].item(), 0)
+                self.assertEqual(y1[0, 3].item(), 0)
 
     def test_train_and_eval_smoke(self) -> None:
         torch.manual_seed(3)

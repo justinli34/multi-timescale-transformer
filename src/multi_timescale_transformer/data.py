@@ -113,7 +113,12 @@ class TokenDataset:
 
 
 class BatchPrefetcher:
-    """Double-buffered pinned uint16 -> GPU async prefetcher (4x less PCIe traffic, overlaps H2D with compute)."""
+    """Sequential, double-buffered pinned uint16 -> GPU async prefetcher.
+
+    Walks contiguously through train.bin starting at `start_offset` (typically `tokens_seen`),
+    guaranteeing zero duplicate tokens within an epoch, exact resumability, identical token
+    order across models, and OS sequential page-cache read-ahead.
+    """
 
     def __init__(
         self,
@@ -121,22 +126,25 @@ class BatchPrefetcher:
         batch_size: int,
         seq_len: int,
         device: torch.device,
-        rng: np.random.Generator,
+        *,
+        start_offset: int = 0,
     ):
         self.dataset = dataset
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.device = device
-        self.rng = rng
-        self.max_start = len(dataset.tokens) - seq_len - 1
-        assert self.max_start > 0, f"Dataset ({len(dataset.tokens)} tokens) too short for seq_len={seq_len}"
+        self.micro_tokens = batch_size * seq_len
+        self.needed = self.micro_tokens + 1
+        self.n_tokens = len(dataset.tokens)
+        assert self.n_tokens >= self.needed, (
+            f"Dataset ({self.n_tokens} tokens) too short for batch_size={batch_size}, seq_len={seq_len}"
+        )
+        self.cursor = start_offset % self.n_tokens
 
         self.use_cuda = device.type == "cuda"
         self.copy_stream = torch.cuda.Stream(device=device) if self.use_cuda else None
         # Two reusable pinned uint16 buffers (avoids per-batch pin_memory allocations)
-        self.host_bufs = [
-            torch.empty((batch_size, seq_len + 1), dtype=torch.uint16, pin_memory=self.use_cuda) for _ in range(2)
-        ]
+        self.host_bufs = [torch.empty((self.needed,), dtype=torch.uint16, pin_memory=self.use_cuda) for _ in range(2)]
         self.buf_events: list[torch.cuda.Event | None] = [None, None]
         self.buf_idx = 0
         self._next_batch: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -151,10 +159,15 @@ class BatchPrefetcher:
             ev.synchronize()
 
         buf = self.host_bufs[idx]
-        starts = self.rng.integers(0, self.max_start, size=self.batch_size)
         arr = buf.numpy()
-        for i, s in enumerate(starts):
-            arr[i] = self.dataset.tokens[s : s + self.seq_len + 1]
+        end = self.cursor + self.needed
+        if end <= self.n_tokens:
+            arr[:] = self.dataset.tokens[self.cursor : end]
+        else:
+            first = self.n_tokens - self.cursor
+            arr[:first] = self.dataset.tokens[self.cursor :]
+            arr[first:] = self.dataset.tokens[: self.needed - first]
+        self.cursor = (self.cursor + self.micro_tokens) % self.n_tokens
 
         if self.copy_stream is not None:
             with torch.cuda.stream(self.copy_stream):
@@ -163,10 +176,16 @@ class BatchPrefetcher:
                 done = torch.cuda.Event()
                 done.record(self.copy_stream)
                 self.buf_events[idx] = done
-                self._next_batch = (gpu_batch[:, :-1], gpu_batch[:, 1:])
+                self._next_batch = (
+                    gpu_batch[:-1].view(self.batch_size, self.seq_len),
+                    gpu_batch[1:].view(self.batch_size, self.seq_len),
+                )
         else:
             cpu_batch = buf.to(torch.long)
-            self._next_batch = (cpu_batch[:, :-1], cpu_batch[:, 1:])
+            self._next_batch = (
+                cpu_batch[:-1].view(self.batch_size, self.seq_len),
+                cpu_batch[1:].view(self.batch_size, self.seq_len),
+            )
 
     def next(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self._next_batch is not None
