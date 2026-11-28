@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import io
 import json
@@ -25,7 +26,13 @@ from multi_timescale_transformer import (
     push_run_files,
     train,
 )
-from multi_timescale_transformer.cli import compare_runs_main, parse_recurrent_layers, test_main, train_main
+from multi_timescale_transformer.cli import (
+    _resolve_resume_hf,
+    compare_runs_main,
+    parse_recurrent_layers,
+    test_main,
+    train_main,
+)
 from multi_timescale_transformer.colab_runner import (
     EXIT_SENTINEL,
     _exec_remote,
@@ -36,6 +43,13 @@ from multi_timescale_transformer.colab_runner import (
 )
 from multi_timescale_transformer.colab_runner import main as colab_run_main
 from multi_timescale_transformer.hub import _CREATED_REPOS
+from multi_timescale_transformer.modal_runner import (
+    build_modal_config,
+    parse_gpu_spec,
+    prepare_remote_cmd,
+    render_modal_app,
+)
+from multi_timescale_transformer.modal_runner import main as modal_run_main
 from multi_timescale_transformer.transformer import (
     TemporalGate,
     chunked_cross_entropy,
@@ -657,6 +671,166 @@ class TestMultiStreamTransformer(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
             self.assertEqual(mock_exec.call_count, 2)
             mock_sleep.assert_called_once_with(5.0)
+
+    def test_modal_runner_gpu_parsing_and_render(self) -> None:
+        self.assertEqual(parse_gpu_spec("H100"), "H100")
+        self.assertEqual(parse_gpu_spec("h100:2"), "H100:2")
+        self.assertEqual(parse_gpu_spec("h100, a100-80gb, h100"), ["H100", "A100-80GB"])
+        self.assertIsNone(parse_gpu_spec("none"))
+        for bad in ("V100", " , ", "H100:0", "H100:abc", "none:1", "H100,none"):
+            with self.assertRaises(ValueError):
+                parse_gpu_spec(bad)
+
+        base_cmd = ["train", "--hf-repo", "user/mst-runs"]
+        self.assertEqual(prepare_remote_cmd(base_cmd, auto_resume=True), [*base_cmd, "--resume-hf"])
+        self.assertEqual(prepare_remote_cmd(base_cmd, auto_resume=False), base_cmd)
+        self.assertEqual(
+            prepare_remote_cmd(["train", "--hf-repo=user/mst-runs", "--resume-hf"], auto_resume=True),
+            ["train", "--hf-repo=user/mst-runs", "--resume-hf"],
+        )
+        self.assertEqual(
+            prepare_remote_cmd(["prepare-data", "--hf-repo", "user/mst-data"], auto_resume=True),
+            ["prepare-data", "--hf-repo", "user/mst-data"],
+        )
+
+        cfg = build_modal_config(
+            app_name="mst-mid",
+            gpu="H100",
+            volume_name="mst-cache",
+            mount_path="/vol",
+            timeout=86400,
+            max_retries=5,
+            cpu=None,
+            memory=None,
+            python_version="3.12",
+            cuda_tag="cu128",
+            pkg_zip=Path("/tmp/mst_pkg.zip"),
+            remote_cmd=base_cmd,
+        )
+        rendered = render_modal_app(cfg)
+        ast.parse(rendered)
+        self.assertIn("mst-mid", rendered)
+        self.assertIn("build-essential", rendered)
+        self.assertNotIn("secret-token", rendered)
+
+    def test_modal_runner_main_invokes_cli(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_modal_cli(app_script: Path, *, detach: bool, env: dict[str, str]) -> int:
+            captured["script"] = app_script.read_text(encoding="utf-8")
+            captured["detach"] = detach
+            captured["hf_token"] = env.get("MST_MODAL_HF_TOKEN")
+            return 0
+
+        with (
+            patch("multi_timescale_transformer.modal_runner.load_hf_token", return_value="hf_test_tok"),
+            patch("multi_timescale_transformer.modal_runner._run_modal_cli", side_effect=fake_modal_cli),
+        ):
+            modal_run_main(
+                [
+                    "--app",
+                    "mst-mid",
+                    "--gpu",
+                    "H100,A100-80GB",
+                    "--detach",
+                    "--max-retries",
+                    "3",
+                    "--",
+                    "train",
+                    "--hf-repo",
+                    "justinli34/mst-runs",
+                ]
+            )
+            self.assertTrue(captured["detach"])
+            self.assertEqual(captured["hf_token"], "hf_test_tok")
+            script = str(captured["script"])
+            self.assertIn("--resume-hf", script)
+            self.assertIn("A100-80GB", script)
+            self.assertNotIn("hf_test_tok", script)
+
+        with (
+            patch("multi_timescale_transformer.modal_runner.load_hf_token", return_value=None),
+            patch("multi_timescale_transformer.modal_runner._run_modal_cli", return_value=127),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            modal_run_main(["--no-hf-token", "--", "train"])
+        self.assertEqual(cm.exception.code, 127)
+
+    def test_resolve_resume_hf_prefers_newer_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp) / "run"
+            ckpt_dir.mkdir()
+            local_latest = ckpt_dir / "latest.pt"
+            torch.save({"step": 1200}, local_latest)
+
+            def fake_pull_older(_repo: str, _run: str, dst: Path, *, filename: str = "latest.pt") -> Path:
+                out = dst / filename
+                torch.save({"step": 1000}, out)
+                return out
+
+            with patch("multi_timescale_transformer.cli.pull_run_checkpoint", side_effect=fake_pull_older):
+                chosen = _resolve_resume_hf("user/mst-runs", "run", ckpt_dir)
+                self.assertEqual(chosen, local_latest)
+                self.assertEqual(torch.load(local_latest, weights_only=True)["step"], 1200)
+
+            def fake_pull_newer(_repo: str, _run: str, dst: Path, *, filename: str = "latest.pt") -> Path:
+                out = dst / filename
+                torch.save({"step": 1500}, out)
+                (dst / "metrics.jsonl").write_text('{"step": 1500}\n', encoding="utf-8")
+                return out
+
+            with patch("multi_timescale_transformer.cli.pull_run_checkpoint", side_effect=fake_pull_newer):
+                chosen = _resolve_resume_hf("user/mst-runs", "run", ckpt_dir)
+                self.assertEqual(chosen, local_latest)
+                self.assertEqual(torch.load(local_latest, weights_only=True)["step"], 1500)
+                self.assertIn("1500", (ckpt_dir / "metrics.jsonl").read_text(encoding="utf-8"))
+
+    def test_pretrain_emergency_checkpoint_on_interrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            data_dir = tmp_dir / "data"
+            ckpt_dir = tmp_dir / "ckpts"
+            data_dir.mkdir()
+            np.tile(np.arange(32, dtype=np.uint16), 64).tofile(data_dir / "train.bin")
+            np.tile(np.arange(32, dtype=np.uint16), 32).tofile(data_dir / "val.bin")
+
+            with (
+                TokenDataset(data_dir / "train.bin") as train_ds,
+                TokenDataset(data_dir / "val.bin") as val_ds,
+            ):
+                model = MultiStreamTransformer(
+                    d_model=32, n_heads=4, d_ff=64, n_layers=1, vocab_size=32, max_seq_len=16, n_streams=2
+                )
+                real_next = BatchPrefetcher.next
+                calls = 0
+
+                def interrupting_next(self_p: BatchPrefetcher) -> tuple[torch.Tensor, torch.Tensor]:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 3:
+                        raise KeyboardInterrupt
+                    return real_next(self_p)
+
+                with (
+                    patch.object(BatchPrefetcher, "next", interrupting_next),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    pretrain(
+                        model,
+                        train_ds,
+                        val_ds,
+                        seq_len=16,
+                        batch_size=2,
+                        grad_accum_steps=1,
+                        total_steps=10,
+                        log_every=10,
+                        eval_every=10,
+                        save_every=10,
+                        checkpoint_dir=ckpt_dir,
+                        compile=False,
+                    )
+                saved = torch.load(ckpt_dir / "latest.pt", weights_only=True)
+                self.assertEqual(saved["step"], 2)
 
 
 if __name__ == "__main__":

@@ -244,127 +244,113 @@ def pretrain(
     accum_loss = torch.zeros((), device=device)
     window_loss = torch.zeros((), device=device)
 
-    for step in range(start_step + 1, total_steps + 1):
-        step_lr_scale = cosine_lr(step - 1, total_steps, 1.0, min_lr_ratio, warmup_steps)
-        for opt, peak_lr in opt_specs:
-            for group in opt.param_groups:
-                group["lr"] = peak_lr * step_lr_scale
+    last_completed_step = start_step
+    try:
+        for step in range(start_step + 1, total_steps + 1):
+            step_lr_scale = cosine_lr(step - 1, total_steps, 1.0, min_lr_ratio, warmup_steps)
+            for opt, peak_lr in opt_specs:
+                for group in opt.param_groups:
+                    group["lr"] = peak_lr * step_lr_scale
 
-        run_model.train()
-        for opt in optimizers:
-            opt.zero_grad(set_to_none=True)
-        accum_loss.zero_()
+            run_model.train()
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
+            accum_loss.zero_()
 
-        for _ in range(grad_accum_steps):
-            inputs, targets = prefetcher.next()
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                loss = run_model(inputs, targets) / grad_accum_steps
-            loss.backward()
-            # Keep loss on GPU to avoid CUDA-CPU sync on every micro-batch
-            accum_loss.add_(loss.detach())
+            for _ in range(grad_accum_steps):
+                inputs, targets = prefetcher.next()
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                    loss = run_model(inputs, targets) / grad_accum_steps
+                loss.backward()
+                # Keep loss on GPU to avoid CUDA-CPU sync on every micro-batch
+                accum_loss.add_(loss.detach())
 
-        if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-        for opt in optimizers:
-            opt.step()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            for opt in optimizers:
+                opt.step()
 
-        window_loss.add_(accum_loss)
-        tokens_seen += tokens_per_step
-        steps_since_log += 1
+            window_loss.add_(accum_loss)
+            tokens_seen += tokens_per_step
+            steps_since_log += 1
+            last_completed_step = step
 
-        is_last = step == total_steps
-        do_eval = (eval_every > 0 and step % eval_every == 0) or is_last
-        do_log = do_eval or (log_every > 0 and step % log_every == 0)
-        do_save = (save_every > 0 and step % save_every == 0) or is_last
+            is_last = step == total_steps
+            do_eval = (eval_every > 0 and step % eval_every == 0) or is_last
+            do_log = do_eval or (log_every > 0 and step % log_every == 0)
+            do_save = (save_every > 0 and step % save_every == 0) or is_last
 
-        if do_log:
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            now = time.perf_counter()
-            wall_time_s = prior_wall_time_s + (now - t_run_start)
-            last_train_loss = (window_loss / steps_since_log).item()
-            window_loss.zero_()
-            elapsed = max(now - t_interval, 1e-6)
-            tok_per_sec = (steps_since_log * tokens_per_step) / elapsed
-            current_lr = lr * step_lr_scale
+            if do_log:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                now = time.perf_counter()
+                wall_time_s = prior_wall_time_s + (now - t_run_start)
+                last_train_loss = (window_loss / steps_since_log).item()
+                window_loss.zero_()
+                elapsed = max(now - t_interval, 1e-6)
+                tok_per_sec = (steps_since_log * tokens_per_step) / elapsed
+                current_lr = lr * step_lr_scale
 
-            record: dict[str, Any] = {
-                "step": step,
-                "tokens_seen": tokens_seen,
-                "wall_time_s": round(wall_time_s, 3),
-                "train_loss": round(last_train_loss, 6),
-                "lr": current_lr,
-                "tok_per_sec": round(tok_per_sec, 1),
-            }
+                record: dict[str, Any] = {
+                    "step": step,
+                    "tokens_seen": tokens_seen,
+                    "wall_time_s": round(wall_time_s, 3),
+                    "train_loss": round(last_train_loss, 6),
+                    "lr": current_lr,
+                    "tok_per_sec": round(tok_per_sec, 1),
+                }
 
-            if do_eval:
-                last_val_loss = evaluate_dataset(
-                    run_model, val_dataset, batch_size, seq_len, max_batches=eval_batches, use_amp=use_amp
-                )
-                record["val_loss"] = round(last_val_loss, 6)
-                record["val_ppl"] = round(math.exp(min(last_val_loss, 20.0)), 4)
-
-                msg = (
-                    f"step {step:6d}/{total_steps} | train loss {last_train_loss:.4f} | "
-                    f"val loss {last_val_loss:.4f} | lr {current_lr:.2e} | {tok_per_sec:,.0f} tok/s"
-                )
-                gate_mean, _ = measure_dataset_gates(
-                    model, val_dataset, batch_size, seq_len, max_batches=min(eval_batches, 10), use_amp=use_amp
-                )
-                if gate_mean.numel() > 0:
-                    overall_gates = [round(v, 5) for v in gate_mean.mean(dim=0).tolist()]
-                    record["stream_gates_mean"] = overall_gates
-                    record["stream_gates_per_layer"] = [[round(v, 5) for v in row] for row in gate_mean.tolist()]
-                    gates_str = ", ".join(f"{v:.3f}" for v in overall_gates)
-                    msg += f" | stream gates [{gates_str}]"
-                print(msg, flush=True)
-
-                if last_val_loss < best_val_loss:
-                    best_val_loss = last_val_loss
-                    best_updated_since_push = True
-                    save_checkpoint(
-                        checkpoint_dir / "best.pt",
-                        model,
-                        optimizers,
-                        step=step,
-                        tokens_seen=tokens_seen,
-                        wall_time_s=wall_time_s,
-                        val_loss=last_val_loss,
-                        best_val_loss=best_val_loss,
-                        train_config=train_config,
+                if do_eval:
+                    last_val_loss = evaluate_dataset(
+                        run_model, val_dataset, batch_size, seq_len, max_batches=eval_batches, use_amp=use_amp
                     )
-            else:
-                print(
-                    f"step {step:6d}/{total_steps} | train loss {last_train_loss:.4f} | "
-                    f"lr {current_lr:.2e} | {tok_per_sec:,.0f} tok/s",
-                    flush=True,
-                )
+                    record["val_loss"] = round(last_val_loss, 6)
+                    record["val_ppl"] = round(math.exp(min(last_val_loss, 20.0)), 4)
 
-            _append_metrics(metrics_path, record)
-            t_interval = time.perf_counter()
-            steps_since_log = 0
+                    msg = (
+                        f"step {step:6d}/{total_steps} | train loss {last_train_loss:.4f} | "
+                        f"val loss {last_val_loss:.4f} | lr {current_lr:.2e} | {tok_per_sec:,.0f} tok/s"
+                    )
+                    gate_mean, _ = measure_dataset_gates(
+                        model, val_dataset, batch_size, seq_len, max_batches=min(eval_batches, 10), use_amp=use_amp
+                    )
+                    if gate_mean.numel() > 0:
+                        overall_gates = [round(v, 5) for v in gate_mean.mean(dim=0).tolist()]
+                        record["stream_gates_mean"] = overall_gates
+                        record["stream_gates_per_layer"] = [[round(v, 5) for v in row] for row in gate_mean.tolist()]
+                        gates_str = ", ".join(f"{v:.3f}" for v in overall_gates)
+                        msg += f" | stream gates [{gates_str}]"
+                    print(msg, flush=True)
 
-        if do_save:
-            wall_time_s = prior_wall_time_s + (time.perf_counter() - t_run_start)
-            save_checkpoint(
-                checkpoint_dir / "latest.pt",
-                model,
-                optimizers,
-                step=step,
-                tokens_seen=tokens_seen,
-                wall_time_s=wall_time_s,
-                val_loss=last_val_loss,
-                best_val_loss=best_val_loss,
-                train_config=train_config,
-            )
-            pushed_files = ["latest.pt", "metrics.jsonl"]
-            if best_updated_since_push:
-                pushed_files.append("best.pt")
-                best_updated_since_push = False
-            if keep_step_checkpoints:
-                step_file = f"step_{step:07d}.pt"
+                    if last_val_loss < best_val_loss:
+                        best_val_loss = last_val_loss
+                        best_updated_since_push = True
+                        save_checkpoint(
+                            checkpoint_dir / "best.pt",
+                            model,
+                            optimizers,
+                            step=step,
+                            tokens_seen=tokens_seen,
+                            wall_time_s=wall_time_s,
+                            val_loss=last_val_loss,
+                            best_val_loss=best_val_loss,
+                            train_config=train_config,
+                        )
+                else:
+                    print(
+                        f"step {step:6d}/{total_steps} | train loss {last_train_loss:.4f} | "
+                        f"lr {current_lr:.2e} | {tok_per_sec:,.0f} tok/s",
+                        flush=True,
+                    )
+
+                _append_metrics(metrics_path, record)
+                t_interval = time.perf_counter()
+                steps_since_log = 0
+
+            if do_save:
+                wall_time_s = prior_wall_time_s + (time.perf_counter() - t_run_start)
                 save_checkpoint(
-                    checkpoint_dir / step_file,
+                    checkpoint_dir / "latest.pt",
                     model,
                     optimizers,
                     step=step,
@@ -374,17 +360,53 @@ def pretrain(
                     best_val_loss=best_val_loss,
                     train_config=train_config,
                 )
-                pushed_files.append(step_file)
-            print(f"saved checkpoint -> {checkpoint_dir / 'latest.pt'} (step {step})", flush=True)
-            if hf_repo is not None:
-                push_run_files(
-                    checkpoint_dir,
-                    hf_repo,
-                    hf_run_name,
-                    pushed_files,
-                    step=step,
-                    private=hf_private,
-                )
+                pushed_files = ["latest.pt", "metrics.jsonl"]
+                if best_updated_since_push:
+                    pushed_files.append("best.pt")
+                    best_updated_since_push = False
+                if keep_step_checkpoints:
+                    step_file = f"step_{step:07d}.pt"
+                    save_checkpoint(
+                        checkpoint_dir / step_file,
+                        model,
+                        optimizers,
+                        step=step,
+                        tokens_seen=tokens_seen,
+                        wall_time_s=wall_time_s,
+                        val_loss=last_val_loss,
+                        best_val_loss=best_val_loss,
+                        train_config=train_config,
+                    )
+                    pushed_files.append(step_file)
+                print(f"saved checkpoint -> {checkpoint_dir / 'latest.pt'} (step {step})", flush=True)
+                if hf_repo is not None:
+                    push_run_files(
+                        checkpoint_dir,
+                        hf_repo,
+                        hf_run_name,
+                        pushed_files,
+                        step=step,
+                        private=hf_private,
+                    )
+    except KeyboardInterrupt:
+        if last_completed_step > start_step:
+            wall_time_s = prior_wall_time_s + (time.perf_counter() - t_run_start)
+            save_checkpoint(
+                checkpoint_dir / "latest.pt",
+                model,
+                optimizers,
+                step=last_completed_step,
+                tokens_seen=tokens_seen,
+                wall_time_s=wall_time_s,
+                val_loss=last_val_loss,
+                best_val_loss=best_val_loss,
+                train_config=train_config,
+            )
+            print(
+                f"interrupted; saved emergency checkpoint -> {checkpoint_dir / 'latest.pt'} (step {last_completed_step})",
+                flush=True,
+            )
+        raise
 
     return {"train_loss": last_train_loss, "val_loss": last_val_loss, "best_val_loss": best_val_loss}
 

@@ -2,7 +2,9 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -31,6 +33,43 @@ def parse_recurrent_layers(spec: str, n_layers: int) -> tuple[int, ...]:
         end = max(start + 1, (3 * n_layers + 1) // 4)
         return tuple(range(start, end))
     return tuple(int(part.strip()) for part in s.split(",") if part.strip())
+
+
+def _checkpoint_step(path: Path) -> int:
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    return int(ckpt.get("step", -1))
+
+
+def _resolve_resume_hf(hf_repo: str, run_name: str, checkpoint_dir: Path) -> Path | None:
+    """Resolve the newest latest.pt across local checkpoint_dir (e.g. Modal Volume) and HF Hub."""
+    local_latest = checkpoint_dir / "latest.pt"
+    if not local_latest.exists():
+        return pull_run_checkpoint(hf_repo, run_name, checkpoint_dir, filename="latest.pt")
+
+    local_step = _checkpoint_step(local_latest)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        hf_latest = pull_run_checkpoint(hf_repo, run_name, tmp_dir, filename="latest.pt")
+        if hf_latest is None:
+            print(f"Resuming from local checkpoint {local_latest} (step {local_step}; none on HF Hub)", flush=True)
+            return local_latest
+        hf_step = _checkpoint_step(hf_latest)
+        if local_step >= hf_step:
+            print(
+                f"Keeping newer local checkpoint {local_latest} (local step {local_step} >= HF step {hf_step})",
+                flush=True,
+            )
+            return local_latest
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(hf_latest, local_latest)
+        hf_metrics = tmp_dir / "metrics.jsonl"
+        if hf_metrics.exists():
+            shutil.copy2(hf_metrics, checkpoint_dir / "metrics.jsonl")
+        print(
+            f"Using newer HF checkpoint (HF step {hf_step} > local step {local_step}) -> {local_latest}",
+            flush=True,
+        )
+        return local_latest
 
 
 def _resolve_device(device_arg: str) -> torch.device:
@@ -133,13 +172,20 @@ def train_main(argv: list[str] | None = None) -> None:
     device = _resolve_device(args.device)
 
     data_dir = args.data_dir
-    if args.hf_data_repo is not None and not (data_dir / "train.bin").exists():
-        data_dir = pull_data_dir(args.hf_data_repo, data_dir, subdir=args.hf_data_subdir)
+    if args.hf_data_repo is not None:
+        clean_sub = args.hf_data_subdir.strip("/")
+        cached_subdir = data_dir / clean_sub if clean_sub else data_dir
+        if (data_dir / "train.bin").exists():
+            pass
+        elif (cached_subdir / "train.bin").exists():
+            data_dir = cached_subdir
+        else:
+            data_dir = pull_data_dir(args.hf_data_repo, data_dir, subdir=args.hf_data_subdir)
 
     resume_path = args.resume
     run_name = args.run_name or args.checkpoint_dir.name
     if resume_path is None and args.resume_hf and args.hf_repo is not None:
-        resume_path = pull_run_checkpoint(args.hf_repo, run_name, args.checkpoint_dir, filename="latest.pt")
+        resume_path = _resolve_resume_hf(args.hf_repo, run_name, args.checkpoint_dir)
 
     meta_path = data_dir / "meta.json"
     raw_vocab_size = (
