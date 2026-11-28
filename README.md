@@ -90,13 +90,13 @@ Matches the exact `131,072 tok/step` batch size and `819k`-token validation slic
 
 ```bash
 # 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
-uv run modal-run --app mst-mid --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/multistream_mid --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-mid --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/multistream_mid_mix5b_2b --steps 15260 --warmup-steps 400 --resume-hf
 
 # 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
-uv run modal-run --app mst-mhc --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_only --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-mhc --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_only_mix5b_2b --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
 
 # 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
-uv run modal-run --app mst-base --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-base --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
 ```
 
 *(Extra flags: `--gpu H100,A100-80GB` for GPU fallback order, `--max-retries N`, `--volume <name>`.)*
@@ -110,13 +110,13 @@ Pulls `mix-5b` from HF Hub, syncs `latest.pt`, `best.pt`, and `metrics.jsonl` ev
 
 ```bash
 # 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
-uv run colab-run --session mst-mid --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --steps 15260 --warmup-steps 400 --resume-hf
+uv run colab-run --session mst-mid --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/multistream_mid_mix5b_2b --steps 15260 --warmup-steps 400 --resume-hf
 
 # 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
-uv run colab-run --session mst-mhc --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/mhc_only --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
+uv run colab-run --session mst-mhc --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/mhc_only_mix5b_2b --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
 
 # 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
-uv run colab-run --session mst-base --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
+uv run colab-run --session mst-base --gpu A100 --auto-resume --retry-interval 60 -- train --save-every 500 --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
 ```
 
 *(Extra flags: `--gpu A100,L4` for GPU fallback order, `--retry-interval N`, `--max-restarts N`.)*
@@ -130,13 +130,13 @@ Runs directly on your local CUDA GPU (pulls `mix-5b` into `data/mix-5b/` if not 
 
 ```bash
 # 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
-uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/multistream_mid --steps 15260 --warmup-steps 400 --resume-hf
+uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/multistream_mid_mix5b_2b --steps 15260 --warmup-steps 400 --resume-hf
 
 # 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
-uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/mhc_only --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
+uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/mhc_only_mix5b_2b --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
 
 # 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
-uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
+uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
 ```
 
 *(For 12–16 GB consumer GPUs, add `--batch-size 4 --grad-accum 32 --eval-batches 200 --grad-checkpointing` to keep the exact same `131,072 tok/step` batch size and `819k` val slice within VRAM.)*
@@ -150,13 +150,13 @@ Pull checkpoints or `metrics.jsonl` from HF Hub anytime (locally on your GPU or 
 
 ```bash
 # Pull best.pt from HF Hub, compute val loss/ppl, print per-layer gate stats, and sample code
-uv run test --hf-repo justinli34/mst-runs --run-name multistream_mid --data-dir data/mix-5b --prompt "def binary_search(arr, target):"
+uv run test --hf-repo justinli34/mst-runs --run-name multistream_mid_mix5b_2b --data-dir data/mix-5b --prompt "def binary_search(arr, target):"
 
 # Or evaluate a local checkpoint
-uv run test --checkpoint checkpoints/multistream_mid/best.pt --data-dir data/mix-5b --prompt "def binary_search(arr, target):"
+uv run test --checkpoint checkpoints/multistream_mid_mix5b_2b/best.pt --data-dir data/mix-5b --prompt "def binary_search(arr, target):"
 
 # Print side-by-side summary table from metrics.jsonl logs
-uv run compare-runs runs/colab_quick/baseline_1stream.jsonl runs/colab_quick/multistream_mid.jsonl runs/colab_quick/multistream_all.jsonl
+uv run compare-runs checkpoints/baseline_1stream_mix5b_2b/metrics.jsonl checkpoints/mhc_only_mix5b_2b/metrics.jsonl checkpoints/multistream_mid_mix5b_2b/metrics.jsonl
 ```
 
 ---
