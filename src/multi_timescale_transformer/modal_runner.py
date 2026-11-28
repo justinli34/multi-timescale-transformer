@@ -47,7 +47,6 @@ from pathlib import Path
 import modal
 
 _CFG = json.loads(__MST_CONFIG_JSON__)
-_HF_TOKEN = os.environ.get("MST_MODAL_HF_TOKEN") if modal.is_local() else None
 
 app = modal.App(_CFG["app_name"])
 
@@ -74,7 +73,12 @@ if _CFG["volume_name"]:
     _vol = modal.Volume.from_name(_CFG["volume_name"], create_if_missing=True)
     _volumes[_CFG["mount_path"]] = _vol
 
-_secrets = [modal.Secret.from_dict({"HF_TOKEN": _HF_TOKEN})] if _HF_TOKEN else []
+# Modal requires identical dependency graphs locally and in-container; use a placeholder value remotely.
+_secrets = (
+    [modal.Secret.from_dict({"HF_TOKEN": os.environ["MST_MODAL_HF_TOKEN"] if modal.is_local() else ""})]
+    if _CFG.get("has_hf_token")
+    else []
+)
 
 _retries = (
     modal.Retries(
@@ -272,6 +276,7 @@ def build_modal_config(
     cuda_tag: str,
     pkg_zip: Path,
     remote_cmd: list[str],
+    has_hf_token: bool = False,
 ) -> dict[str, Any]:
     """Build the JSON-serializable config passed to the generated Modal app script."""
     return {
@@ -287,6 +292,7 @@ def build_modal_config(
         "cuda_tag": cuda_tag,
         "pkg_zip": str(pkg_zip),
         "remote_cmd": remote_cmd,
+        "has_hf_token": has_hf_token,
     }
 
 
@@ -405,6 +411,7 @@ def main(argv: list[str] | None = None) -> None:
                 cuda_tag=args.cuda,
                 pkg_zip=pkg_zip,
                 remote_cmd=prepared_cmd,
+                has_hf_token=hf_token is not None,
             )
             app_script = tmp_dir / "modal_app.py"
             app_script.write_text(render_modal_app(cfg), encoding="utf-8")

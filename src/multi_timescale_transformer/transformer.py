@@ -40,7 +40,8 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 def sinkhorn_knopp(logits: torch.Tensor, n_iters: int = 15) -> torch.Tensor:
     """Project (..., n, n) logits onto doubly stochastic matrices (rows and cols sum to 1)."""
     if logits.size(-1) == 1:
-        return torch.ones_like(logits)
+        # Preserve autograd connectivity (zero grad) so DDP does not flag alpha_mix/b_mix as unused
+        return logits * 0.0 + 1.0
     M = (logits.float() - logits.float().amax(dim=-1, keepdim=True)).exp().clamp_min(1e-12)
     for _ in range(n_iters):
         M = M / M.sum(dim=-1, keepdim=True)
