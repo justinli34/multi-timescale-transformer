@@ -193,6 +193,7 @@ def train_main(argv: list[str] | None = None) -> None:
     device, rank, local_rank, world_size, is_distributed = _init_distributed(args.device)
     is_main = rank == 0
 
+    failed = False
     try:
         data_dir = args.data_dir
         if args.hf_data_repo is not None:
@@ -282,8 +283,13 @@ def train_main(argv: list[str] | None = None) -> None:
                 local_rank=local_rank,
                 world_size=world_size,
             )
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if is_distributed and dist.is_initialized():
+        # Skip collective teardown on unhandled errors so torchrun terminates peer ranks immediately
+        # instead of hanging for the 600s NCCL watchdog timeout.
+        if is_distributed and dist.is_initialized() and not failed:
             dist.destroy_process_group()
 
 

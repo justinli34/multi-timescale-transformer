@@ -2,7 +2,10 @@ import contextlib
 import importlib.util
 import json
 import math
+import os
+import shutil
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -135,6 +138,77 @@ def _append_metrics(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
+
+
+class _AsyncHubPusher:
+    """Background HF Hub uploader so GPUs never block on checkpoint uploads."""
+
+    def __init__(self, checkpoint_dir: Path, hf_repo: str, run_name: str, *, private: bool = True) -> None:
+        self.checkpoint_dir = checkpoint_dir
+        self.hf_repo = hf_repo
+        self.run_name = run_name
+        self.private = private
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hf-push")
+        self._pending: Future[bool] | None = None
+        self._pending_had_best = False
+
+    def _stage_files(self, filenames: list[str]) -> tuple[Path, list[str]]:
+        stage_dir = self.checkpoint_dir / ".hf_stage"
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        staged: list[str] = []
+        for name in filenames:
+            src = self.checkpoint_dir / name
+            if not src.exists():
+                continue
+            dst = stage_dir / name
+            # Copy append-only logs (mutated in-place); hardlink immutable atomic checkpoints when possible.
+            if name.endswith(".jsonl"):
+                shutil.copy2(src, dst)
+            else:
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+            staged.append(name)
+        return stage_dir, staged
+
+    def _push_worker(self, stage_dir: Path, filenames: list[str], step: int) -> bool:
+        try:
+            push_run_files(stage_dir, self.hf_repo, self.run_name, filenames, step=step, private=self.private)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hub] warning: failed to push step {step} to {self.hf_repo}/{self.run_name}: {exc}", flush=True)
+            return False
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _drain_pending(self) -> bool:
+        """Wait for any in-flight upload; returns True if a failed push contained best.pt."""
+        if self._pending is None:
+            return False
+        ok = self._pending.result()
+        retry_best = self._pending_had_best and not ok
+        self._pending = None
+        self._pending_had_best = False
+        return retry_best
+
+    def submit(self, filenames: list[str], *, step: int) -> None:
+        retry_best = self._drain_pending()
+        files = list(filenames)
+        if retry_best and "best.pt" not in files:
+            files.append("best.pt")
+        stage_dir, staged = self._stage_files(files)
+        if not staged:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return
+        self._pending_had_best = "best.pt" in staged
+        self._pending = self._executor.submit(self._push_worker, stage_dir, staged, step)
+
+    def close(self, *, wait: bool = True) -> None:
+        if wait:
+            self._drain_pending()
+        self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
 
 def load_checkpoint(
@@ -270,6 +344,11 @@ def pretrain(
     last_val_loss = best_val_loss
     best_updated_since_push = False
     hf_run_name = run_name or checkpoint_dir.name
+    hub_pusher = (
+        _AsyncHubPusher(checkpoint_dir, hf_repo, hf_run_name, private=hf_private)
+        if (hf_repo is not None and is_main)
+        else None
+    )
     t_run_start = time.perf_counter()
     t_interval = t_run_start
     steps_since_log = 0
@@ -277,6 +356,7 @@ def pretrain(
     window_loss = torch.zeros((), device=device)
 
     last_completed_step = start_step
+    completed = False
     try:
         for step in range(start_step + 1, total_steps + 1):
             step_lr_scale = cosine_lr(step - 1, total_steps, 1.0, min_lr_ratio, warmup_steps)
@@ -427,20 +507,14 @@ def pretrain(
                     )
                     pushed_files.append(step_file)
                 print(f"saved checkpoint -> {checkpoint_dir / 'latest.pt'} (step {step})", flush=True)
-                if hf_repo is not None:
-                    push_run_files(
-                        checkpoint_dir,
-                        hf_repo,
-                        hf_run_name,
-                        pushed_files,
-                        step=step,
-                        private=hf_private,
-                    )
+                if hub_pusher is not None:
+                    hub_pusher.submit(pushed_files, step=step)
 
             if do_log or do_save:
                 if is_distributed and (do_eval or do_save):
                     dist.barrier()
                 t_interval = time.perf_counter()
+        completed = True
     except KeyboardInterrupt:
         if is_main and last_completed_step > start_step:
             wall_time_s = prior_wall_time_s + (time.perf_counter() - t_run_start)
@@ -460,6 +534,9 @@ def pretrain(
                 flush=True,
             )
         raise
+    finally:
+        if hub_pusher is not None:
+            hub_pusher.close(wait=completed)
 
     return {"train_loss": last_train_loss, "val_loss": last_val_loss, "best_val_loss": best_val_loss}
 

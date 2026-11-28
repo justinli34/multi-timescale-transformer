@@ -18,6 +18,7 @@ from multi_timescale_transformer import (
 )
 from multi_timescale_transformer.data import DataSource, prepare_data
 from multi_timescale_transformer.modal_runner import build_modal_config, render_modal_app
+from multi_timescale_transformer.train import _AsyncHubPusher
 from multi_timescale_transformer.transformer import (
     TemporalGate,
     chunked_cross_entropy,
@@ -336,6 +337,37 @@ class TestMultiStreamTransformer(unittest.TestCase):
             remote_cmd=["train", "--hf-repo", "user/mst-runs"],
         )
         ast.parse(render_modal_app(cfg))
+
+    def test_async_hub_pusher_stages_and_retries_best_on_error(self) -> None:
+        calls: list[tuple[list[str], int, bytes]] = []
+
+        def fake_push(
+            stage_dir: Path, _repo: str, _run: str, filenames: list[str], *, step: int, private: bool = True
+        ) -> None:
+            calls.append((list(filenames), step, (stage_dir / "metrics.jsonl").read_bytes()))
+            if step == 100:
+                raise RuntimeError("storage quota exceeded")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp)
+            (ckpt_dir / "latest.pt").write_bytes(b"v1")
+            (ckpt_dir / "best.pt").write_bytes(b"best1")
+            (ckpt_dir / "metrics.jsonl").write_bytes(b'{"step": 100}\n')
+
+            pusher = _AsyncHubPusher(ckpt_dir, "user/mst-runs", "run_a")
+            with patch("multi_timescale_transformer.train.push_run_files", side_effect=fake_push):
+                pusher.submit(["latest.pt", "metrics.jsonl", "best.pt"], step=100)
+                # Mutate metrics.jsonl in-place right after submit to verify staged snapshot is isolated
+                (ckpt_dir / "metrics.jsonl").write_bytes(b'{"step": 100}\n{"step": 200}\n')
+                pusher.submit(["latest.pt", "metrics.jsonl"], step=200)
+                pusher.close(wait=True)
+
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], ["latest.pt", "metrics.jsonl", "best.pt"])
+            self.assertEqual(calls[0][2], b'{"step": 100}\n')
+            # Failed step 100 upload included best.pt, so step 200 automatically retries it
+            self.assertIn("best.pt", calls[1][0])
+            self.assertFalse((ckpt_dir / ".hf_stage").exists())
 
 
 if __name__ == "__main__":
