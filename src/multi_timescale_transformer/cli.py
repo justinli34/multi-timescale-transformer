@@ -27,8 +27,8 @@ def parse_recurrent_layers(spec: str, n_layers: int) -> tuple[int, ...]:
     if s == "none":
         return ()
     if s == "mid":
-        start = n_layers // 3
-        end = max(start + 1, (2 * n_layers) // 3)
+        start = n_layers // 4
+        end = max(start + 1, (3 * n_layers + 1) // 4)
         return tuple(range(start, end))
     return tuple(int(part.strip()) for part in s.split(",") if part.strip())
 
@@ -86,12 +86,12 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--resume-hf", action="store_true", help="Pull latest.pt & metrics.jsonl from --hf-repo if present."
     )
-    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--keep-step-checkpoints", action="store_true")
     parser.add_argument(
         "--log-every", type=int, default=25, help="Append train metrics to metrics.jsonl every N steps."
     )
-    parser.add_argument("--eval-every", type=int, default=250)
+    parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-batches", type=int, default=50)
 
     # Model architecture (~59M params default with tied gpt2 embeddings: d_model=512, n_layers=10)
@@ -99,12 +99,12 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--n-heads", type=int, default=8)
     parser.add_argument("--d-ff", type=int, default=1408)
     parser.add_argument("--n-layers", type=int, default=10)
-    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--n-streams", type=int, default=4)
     parser.add_argument(
         "--recurrent-layers",
-        default="all",
-        help="Which layers have temporal gating: 'all', 'mid', 'none', or comma-separated indices (e.g. '3,4,5,6').",
+        default="mid",
+        help="Which layers have temporal gating: 'mid' (middle half, default), 'all', 'none', or comma-separated indices.",
     )
     parser.add_argument("--sinkhorn-iters", type=int, default=15)
     parser.add_argument("--no-tie-embeddings", action="store_true")
@@ -112,15 +112,15 @@ def train_main(argv: list[str] | None = None) -> None:
 
     # Optimization
     parser.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
-    parser.add_argument("--steps", type=int, default=10_000)
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--steps", type=int, default=15_000)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument(
         "--muon-lr", type=float, default=None, help="Override Muon LR (defaults to --lr via match_rms_adamw)."
     )
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
-    parser.add_argument("--warmup-steps", type=int, default=200)
+    parser.add_argument("--warmup-steps", type=int, default=300)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--no-amp", action="store_true")

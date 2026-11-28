@@ -67,7 +67,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--keep", action="store_true", help="Keep the VM running after completion (default: stop VM).")
     parser.add_argument("--no-hf-token", action="store_true", help="Skip uploading ~/.cache/huggingface/token.")
-    parser.add_argument("--timeout", type=float, default=1800.0, help="colab exec silence timeout in seconds.")
+    parser.add_argument(
+        "--timeout", type=float, default=0.0, help="colab exec silence timeout in seconds (0 = no limit)."
+    )
     parser.add_argument(
         "--project-root",
         type=Path,

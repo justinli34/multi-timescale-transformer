@@ -48,17 +48,17 @@ Uses Muon + AdamW by default (`--optimizer muon|adamw`; Muon runs only on shared
 - Optional automatic HF Hub push (`--hf-repo`), shard pull (`--hf-data-repo`), and auto-resume (`--resume-hf`)
 
 ```bash
-# 1) Multi-Stream (mid-stack recurrence — best performing in quick A100 comparison)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_mid --recurrent-layers mid --steps 30000 --batch-size 32 --grad-accum 4 --seq-len 512 --resume-hf
+# 1) Multi-Stream (mid-stack recurrence: layers 2..6 of 10, default --seq-len 1024, 65k tok/step)
+uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_mid --recurrent-layers mid --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
 
 # 2) Multi-Stream (all layers recurrent)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_all --recurrent-layers all --steps 30000 --batch-size 32 --grad-accum 4 --seq-len 512 --resume-hf
+uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_all --recurrent-layers all --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
 
 # 3) mHC-only ablation (4 streams, no temporal gating)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/mhc_only --n-streams 4 --recurrent-layers none --steps 30000 --batch-size 32 --grad-accum 4 --seq-len 512 --resume-hf
+uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/mhc_only --n-streams 4 --recurrent-layers none --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
 
 # 4) Parameter-matched single-stream baseline (1 stream, no temporal gates)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 1472 --steps 30000 --batch-size 32 --grad-accum 4 --seq-len 512 --resume-hf
+uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 1472 --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
 
 # Local resume, gradient checkpointing (lower VRAM), or pure AdamW:
 uv run train --data-dir data --checkpoint-dir checkpoints/multistream_mid --resume checkpoints/multistream_mid/latest.pt --grad-checkpointing --optimizer adamw
@@ -88,7 +88,7 @@ Install `google-colab-cli` once (`uv tool install google-colab-cli`) and log int
 uv run colab-run --gpu A100 -- prepare-data --out-dir /content/data --preset mix --train-tokens 2000000000 --val-tokens 5000000 --hf-repo <user>/mst-data --hf-subdir mix-2b
 
 # Step 2: Pretrain on Colab A100 (pulls shard from HF, syncs checkpoints & metrics.jsonl back to HF, auto-stops VM)
-uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --recurrent-layers mid --steps 30000 --batch-size 32 --grad-accum 4 --seq-len 512 --resume-hf
+uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --steps 30500 --resume-hf
 ```
 
 ### 5. Unit Tests & Profiling

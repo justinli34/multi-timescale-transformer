@@ -156,7 +156,8 @@ class TestMultiStreamTransformer(unittest.TestCase):
 
     def test_recurrent_layer_configurations_and_cli_parser(self) -> None:
         self.assertEqual(parse_recurrent_layers("all", 6), (0, 1, 2, 3, 4, 5))
-        self.assertEqual(parse_recurrent_layers("mid", 12), (4, 5, 6, 7))
+        self.assertEqual(parse_recurrent_layers("mid", 10), (2, 3, 4, 5, 6))
+        self.assertEqual(parse_recurrent_layers("mid", 12), (3, 4, 5, 6, 7, 8))
         self.assertEqual(parse_recurrent_layers("none", 6), ())
         self.assertEqual(parse_recurrent_layers("1, 3, 5", 6), (1, 3, 5))
 

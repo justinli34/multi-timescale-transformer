@@ -244,6 +244,7 @@ def pretrain(
     t_interval = t_run_start
     steps_since_log = 0
     accum_loss = torch.zeros((), device=device)
+    window_loss = torch.zeros((), device=device)
 
     for step in range(start_step + 1, total_steps + 1):
         step_lr_scale = cosine_lr(step - 1, total_steps, 1.0, min_lr_ratio, warmup_steps)
@@ -269,6 +270,7 @@ def pretrain(
         for opt in optimizers:
             opt.step()
 
+        window_loss.add_(accum_loss)
         tokens_seen += tokens_per_step
         steps_since_log += 1
 
@@ -282,7 +284,8 @@ def pretrain(
                 torch.cuda.synchronize(device)
             now = time.perf_counter()
             wall_time_s = prior_wall_time_s + (now - t_run_start)
-            last_train_loss = accum_loss.item()
+            last_train_loss = (window_loss / steps_since_log).item()
+            window_loss.zero_()
             elapsed = max(now - t_interval, 1e-6)
             tok_per_sec = (steps_since_log * tokens_per_step) / elapsed
             current_lr = lr * step_lr_scale
