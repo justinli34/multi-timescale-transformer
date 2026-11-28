@@ -84,22 +84,22 @@ uv run prepare-data --out-dir data/mix-5b --preset mix --train-tokens 5000000000
 ### Step 2: Pretrain the 3 Parameter-Matched 125M Models
 
 <details>
-<summary><strong>Option A: Modal (H100)</strong> — tuned for 80 GB H100 (<code>32×4</code> batch, <code>/vol</code> cache, detached + preemption retries)</summary>
+<summary><strong>Option A: Modal (4×H100 DDP)</strong> — fast ~45–55 min run (<code>32×1×4</code> batch, <code>/vol</code> cache, detached + preemption retries)</summary>
 
-Matches the exact `131,072 tok/step` batch size and `819k`-token validation slice (`32 × 25 = 16 × 50`), caches `mix-5b` and checkpoints on the persistent Modal Volume (`/vol`), and saves an emergency `latest.pt` on `SIGINT` preemption before Modal retries:
+Uses `modal-run`'s default `--gpu H100:4` (auto-launches `torchrun` DDP across all 4 GPUs), matching the exact `131,072 tok/step` global batch (`4 × 32 × 1 × 1024`) and `819k`-token validation slice (`32 × 25 = 16 × 50`), caching `mix-5b` and checkpoints on the persistent Modal Volume (`/vol`), and saving an emergency `latest.pt` on `SIGINT` preemption before Modal retries:
 
 ```bash
 # 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
-uv run modal-run --app mst-mid --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/multistream_mid_mix5b_2b --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-mid --gpu H100:4 --detach -- train --batch-size 32 --grad-accum 1 --eval-batches 25 --save-every 2000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/multistream_mid_mix5b_2b --steps 15260 --warmup-steps 400 --resume-hf
 
 # 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
-uv run modal-run --app mst-mhc --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_only_mix5b_2b --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-mhc --gpu H100:4 --detach -- train --batch-size 32 --grad-accum 1 --eval-batches 25 --save-every 2000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_only_mix5b_2b --recurrent-layers none --steps 15260 --warmup-steps 400 --resume-hf
 
 # 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
-uv run modal-run --app mst-base --gpu H100 --detach -- train --batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
+uv run modal-run --app mst-base --gpu H100:4 --detach -- train --batch-size 32 --grad-accum 1 --eval-batches 25 --save-every 2000 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
 ```
 
-*(Extra flags: `--gpu H100,A100-80GB` for GPU fallback order, `--max-retries N`, `--volume <name>`.)*
+*(Other GPU counts keep identical math: **1×H100** → `--gpu H100` with `--batch-size 32 --grad-accum 4 --eval-batches 25 --save-every 1000`; **8×H100** → `--gpu H100:8` with `--batch-size 16 --grad-accum 1 --eval-batches 50 --save-every 2500`. Extra flags: `--gpu H100:4,A100-80GB:4`, `--max-retries N`, `--volume <name>`.)*
 
 </details>
 
@@ -139,7 +139,7 @@ uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data
 uv run train --save-every 500 --data-dir data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b --hf-repo justinli34/mst-runs --checkpoint-dir checkpoints/baseline_1stream_mix5b_2b --n-streams 1 --recurrent-layers none --d-ff 2112 --steps 15260 --warmup-steps 400 --resume-hf
 ```
 
-*(For 12–16 GB consumer GPUs, add `--batch-size 4 --grad-accum 32 --eval-batches 200 --grad-checkpointing` to keep the exact same `131,072 tok/step` batch size and `819k` val slice within VRAM.)*
+*(For 12–16 GB consumer GPUs, add `--batch-size 4 --grad-accum 32 --eval-batches 200 --grad-checkpointing` to keep the exact same `131,072 tok/step` batch size and `819k` val slice within VRAM. For local multi-GPU DDP, replace `uv run train` with `uv run torchrun --standalone --nproc_per_node=N -m multi_timescale_transformer.cli` and divide `--grad-accum` by `N`.)*
 
 </details>
 

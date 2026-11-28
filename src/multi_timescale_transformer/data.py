@@ -128,18 +128,24 @@ class BatchPrefetcher:
         device: torch.device,
         *,
         start_offset: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
     ):
+        assert 0 <= rank < world_size, f"Invalid rank={rank} for world_size={world_size}"
         self.dataset = dataset
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.device = device
+        self.rank = rank
+        self.world_size = world_size
         self.micro_tokens = batch_size * seq_len
+        self.stride_tokens = self.micro_tokens * world_size
         self.needed = self.micro_tokens + 1
         self.n_tokens = len(dataset.tokens)
         assert self.n_tokens >= self.needed, (
             f"Dataset ({self.n_tokens} tokens) too short for batch_size={batch_size}, seq_len={seq_len}"
         )
-        self.cursor = start_offset % self.n_tokens
+        self.cursor = (start_offset + rank * self.micro_tokens) % self.n_tokens
 
         self.use_cuda = device.type == "cuda"
         self.copy_stream = torch.cuda.Stream(device=device) if self.use_cuda else None
@@ -167,7 +173,7 @@ class BatchPrefetcher:
             first = self.n_tokens - self.cursor
             arr[:first] = self.dataset.tokens[self.cursor :]
             arr[first:] = self.dataset.tokens[: self.needed - first]
-        self.cursor = (self.cursor + self.micro_tokens) % self.n_tokens
+        self.cursor = (self.cursor + self.stride_tokens) % self.n_tokens
 
         if self.copy_stream is not None:
             with torch.cuda.stream(self.copy_stream):

@@ -498,6 +498,21 @@ class TestMultiStreamTransformer(unittest.TestCase):
                 self.assertEqual(x1[0, 4].item(), 0)
                 self.assertEqual(y1[0, 3].item(), 0)
 
+                # Multi-GPU rank sharding produces the exact same global token stream as single-GPU grad_accum
+                p_single = BatchPrefetcher(ds, batch_size=2, seq_len=8, device=torch.device("cpu"), start_offset=10)
+                p_ranks = [
+                    BatchPrefetcher(
+                        ds, batch_size=2, seq_len=8, device=torch.device("cpu"), start_offset=10, rank=r, world_size=4
+                    )
+                    for r in range(4)
+                ]
+                for _ in range(3):
+                    single_chunks = [p_single.next() for _ in range(4)]
+                    rank_chunks = [pr.next() for pr in p_ranks]
+                    for (sx, sy), (rx, ry) in zip(single_chunks, rank_chunks, strict=True):
+                        torch.testing.assert_close(rx, sx)
+                        torch.testing.assert_close(ry, sy)
+
     def test_train_and_eval_smoke(self) -> None:
         torch.manual_seed(3)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -711,6 +726,7 @@ class TestMultiStreamTransformer(unittest.TestCase):
         ast.parse(rendered)
         self.assertIn("mst-mid", rendered)
         self.assertIn("build-essential", rendered)
+        self.assertIn("torchrun", rendered)
         self.assertNotIn("secret-token", rendered)
 
     def test_modal_runner_main_invokes_cli(self) -> None:
@@ -726,6 +742,10 @@ class TestMultiStreamTransformer(unittest.TestCase):
             patch("multi_timescale_transformer.modal_runner.load_hf_token", return_value="hf_test_tok"),
             patch("multi_timescale_transformer.modal_runner._run_modal_cli", side_effect=fake_modal_cli),
         ):
+            # Default GPU should be H100:4
+            modal_run_main(["--", "train", "--hf-repo", "justinli34/mst-runs"])
+            self.assertIn('"gpu": "H100:4"', str(captured["script"]))
+
             modal_run_main(
                 [
                     "--app",
@@ -831,6 +851,103 @@ class TestMultiStreamTransformer(unittest.TestCase):
                     )
                 saved = torch.load(ckpt_dir / "latest.pt", weights_only=True)
                 self.assertEqual(saved["step"], 2)
+
+    def test_pretrain_ddp_rank_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            data_dir = tmp_dir / "data"
+            data_dir.mkdir()
+            np.tile(np.arange(32, dtype=np.uint16), 64).tofile(data_dir / "train.bin")
+            np.tile(np.arange(32, dtype=np.uint16), 32).tofile(data_dir / "val.bin")
+
+            no_sync_calls = 0
+
+            class FakeDDP(torch.nn.Module):
+                def __init__(self, module: torch.nn.Module, **_kwargs: object) -> None:
+                    super().__init__()
+                    self.module = module
+
+                def no_sync(self) -> contextlib.AbstractContextManager[None]:
+                    nonlocal no_sync_calls
+                    no_sync_calls += 1
+                    return contextlib.nullcontext()
+
+                def forward(self, *args: object, **kwargs: object) -> object:
+                    return self.module(*args, **kwargs)
+
+            with (
+                TokenDataset(data_dir / "train.bin") as train_ds,
+                TokenDataset(data_dir / "val.bin") as val_ds,
+            ):
+                # Rank 0 writes unwrapped checkpoints & metrics with tokens_seen scaled by world_size=4
+                ckpt0 = tmp_dir / "ckpts_r0"
+                m0 = MultiStreamTransformer(
+                    d_model=32, n_heads=4, d_ff=64, n_layers=1, vocab_size=32, max_seq_len=16, n_streams=2
+                )
+                with (
+                    patch("multi_timescale_transformer.train.dist.is_available", return_value=True),
+                    patch("multi_timescale_transformer.train.dist.is_initialized", return_value=True),
+                    patch("multi_timescale_transformer.train.dist.all_reduce") as mock_ar,
+                    patch("multi_timescale_transformer.train.dist.barrier") as mock_bar,
+                    patch("multi_timescale_transformer.train.DDP", FakeDDP),
+                ):
+                    pretrain(
+                        m0,
+                        train_ds,
+                        val_ds,
+                        seq_len=16,
+                        batch_size=2,
+                        grad_accum_steps=2,
+                        total_steps=2,
+                        log_every=1,
+                        eval_every=2,
+                        eval_batches=2,
+                        save_every=2,
+                        checkpoint_dir=ckpt0,
+                        compile=False,
+                        rank=0,
+                        local_rank=0,
+                        world_size=4,
+                    )
+                self.assertEqual(no_sync_calls, 2)  # 1 no_sync per step when grad_accum_steps=2
+                self.assertEqual(mock_ar.call_count, 2)
+                self.assertEqual(mock_bar.call_count, 1)
+                saved = torch.load(ckpt0 / "latest.pt", weights_only=True)
+                self.assertEqual(saved["tokens_seen"], 2 * 2 * 2 * 4 * 16)
+                self.assertFalse(any(k.startswith("module.") for k in saved["model"]))
+                self.assertTrue((ckpt0 / "metrics.jsonl").exists())
+
+                # Non-zero rank must not write checkpoints or metrics
+                ckpt1 = tmp_dir / "ckpts_r1"
+                m1 = MultiStreamTransformer(
+                    d_model=32, n_heads=4, d_ff=64, n_layers=1, vocab_size=32, max_seq_len=16, n_streams=2
+                )
+                with (
+                    patch("multi_timescale_transformer.train.dist.is_available", return_value=True),
+                    patch("multi_timescale_transformer.train.dist.is_initialized", return_value=True),
+                    patch("multi_timescale_transformer.train.dist.all_reduce"),
+                    patch("multi_timescale_transformer.train.dist.barrier"),
+                    patch("multi_timescale_transformer.train.DDP", FakeDDP),
+                ):
+                    pretrain(
+                        m1,
+                        train_ds,
+                        val_ds,
+                        seq_len=16,
+                        batch_size=2,
+                        grad_accum_steps=1,
+                        total_steps=2,
+                        log_every=1,
+                        eval_every=2,
+                        eval_batches=2,
+                        save_every=2,
+                        checkpoint_dir=ckpt1,
+                        compile=False,
+                        rank=1,
+                        local_rank=1,
+                        world_size=4,
+                    )
+                self.assertFalse(ckpt1.exists())
 
 
 if __name__ == "__main__":

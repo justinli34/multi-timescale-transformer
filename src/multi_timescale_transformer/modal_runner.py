@@ -26,6 +26,7 @@ VALID_GPUS = (
     "none",
 )
 _GPU_CANONICAL = {g.lower(): g for g in VALID_GPUS}
+DEFAULT_GPU = "H100:4"
 DEFAULT_VOLUME_NAME = "mst-cache"
 DEFAULT_MOUNT_PATH = "/vol"
 DEFAULT_TIMEOUT_S = 86_400
@@ -131,9 +132,24 @@ def run_remote(remote_cmd: list[str]) -> int:
 
         threading.Thread(target=_periodic_commit, daemon=True).start()
 
-    print("[modal-run] executing:", " ".join(remote_cmd), flush=True)
+    launch_cmd = list(remote_cmd)
+    if launch_cmd and launch_cmd[0] == "train":
+        import torch
+
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if n_gpus > 1:
+            launch_cmd = [
+                "torchrun",
+                "--standalone",
+                f"--nproc_per_node={n_gpus}",
+                "-m",
+                "multi_timescale_transformer.cli",
+                *launch_cmd[1:],
+            ]
+
+    print("[modal-run] executing:", " ".join(launch_cmd), flush=True)
     try:
-        proc = subprocess.Popen(remote_cmd)
+        proc = subprocess.Popen(launch_cmd)
         try:
             rc = proc.wait()
         except KeyboardInterrupt:
@@ -302,10 +318,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--app", "-a", default="mst-run", help="Modal app name (default: mst-run).")
     parser.add_argument(
         "--gpu",
-        default="H100",
+        default=DEFAULT_GPU,
         help=(
-            f"Modal GPU type, count ('H100:2'), or comma-separated fallback list ('H100,A100-80GB'). "
-            f"Valid: {', '.join(VALID_GPUS)} (default: H100)."
+            f"Modal GPU type, count ('H100:4'), or comma-separated fallback list ('H100:4,A100-80GB:4'). "
+            f"Valid: {', '.join(VALID_GPUS)} (default: {DEFAULT_GPU})."
         ),
     )
     parser.add_argument(

@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 
 from multi_timescale_transformer.data import PRESETS, TokenDataset, get_tokenizer, pad_vocab_size, prepare_data
 from multi_timescale_transformer.hub import pull_data_dir, pull_run_checkpoint, push_data_dir
@@ -70,6 +71,26 @@ def _resolve_resume_hf(hf_repo: str, run_name: str, checkpoint_dir: Path) -> Pat
             flush=True,
         )
         return local_latest
+
+
+def _init_distributed(device_arg: str) -> tuple[torch.device, int, int, int, bool]:
+    """Initialize torch.distributed when launched under torchrun (WORLD_SIZE > 1), else single-device."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return _resolve_device(device_arg), 0, 0, 1, False
+
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    use_cuda = (device_arg == "auto" and torch.cuda.is_available()) or device_arg.startswith("cuda")
+    if use_cuda:
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+        backend = "nccl"
+    else:
+        device = torch.device("cpu")
+        backend = "gloo"
+    dist.init_process_group(backend=backend)
+    return device, rank, local_rank, world_size, True
 
 
 def _resolve_device(device_arg: str) -> torch.device:
@@ -169,82 +190,101 @@ def train_main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     torch.manual_seed(args.seed)
-    device = _resolve_device(args.device)
+    device, rank, local_rank, world_size, is_distributed = _init_distributed(args.device)
+    is_main = rank == 0
 
-    data_dir = args.data_dir
-    if args.hf_data_repo is not None:
-        clean_sub = args.hf_data_subdir.strip("/")
-        cached_subdir = data_dir / clean_sub if clean_sub else data_dir
-        if (data_dir / "train.bin").exists():
-            pass
-        elif (cached_subdir / "train.bin").exists():
-            data_dir = cached_subdir
-        else:
-            data_dir = pull_data_dir(args.hf_data_repo, data_dir, subdir=args.hf_data_subdir)
+    try:
+        data_dir = args.data_dir
+        if args.hf_data_repo is not None:
+            clean_sub = args.hf_data_subdir.strip("/")
+            cached_subdir = data_dir / clean_sub if clean_sub else data_dir
+            if (data_dir / "train.bin").exists():
+                pass
+            elif (cached_subdir / "train.bin").exists():
+                data_dir = cached_subdir
+            else:
+                if is_main:
+                    data_dir = pull_data_dir(args.hf_data_repo, data_dir, subdir=args.hf_data_subdir)
+                if is_distributed:
+                    dist.barrier()
+                if not is_main:
+                    data_dir = cached_subdir if (cached_subdir / "train.bin").exists() else data_dir
 
-    resume_path = args.resume
-    run_name = args.run_name or args.checkpoint_dir.name
-    if resume_path is None and args.resume_hf and args.hf_repo is not None:
-        resume_path = _resolve_resume_hf(args.hf_repo, run_name, args.checkpoint_dir)
+        resume_path = args.resume
+        run_name = args.run_name or args.checkpoint_dir.name
+        if resume_path is None and args.resume_hf and args.hf_repo is not None:
+            if is_main:
+                resume_path = _resolve_resume_hf(args.hf_repo, run_name, args.checkpoint_dir)
+            if is_distributed:
+                dist.barrier()
+            if not is_main:
+                local_latest = args.checkpoint_dir / "latest.pt"
+                resume_path = local_latest if local_latest.exists() else None
 
-    meta_path = data_dir / "meta.json"
-    raw_vocab_size = (
-        json.loads(meta_path.read_text())["vocab_size"] if meta_path.exists() else get_tokenizer("gpt2").n_vocab
-    )
-    # Pad vocab to a multiple of 64 (e.g. 50257 -> 50304) for Tensor Core-aligned output GEMMs
-    vocab_size = pad_vocab_size(raw_vocab_size)
-
-    with (
-        TokenDataset(data_dir / "train.bin") as train_dataset,
-        TokenDataset(data_dir / "val.bin") as val_dataset,
-    ):
-        if resume_path is not None:
-            model, _ = load_checkpoint(resume_path, device, gradient_checkpointing=args.grad_checkpointing)
-        else:
-            recurrent_layers = parse_recurrent_layers(args.recurrent_layers, args.n_layers)
-            model = MultiStreamTransformer(
-                d_model=args.d_model,
-                n_heads=args.n_heads,
-                d_ff=args.d_ff,
-                n_layers=args.n_layers,
-                vocab_size=vocab_size,
-                max_seq_len=args.seq_len,
-                n_streams=args.n_streams,
-                recurrent_layers=recurrent_layers,
-                sinkhorn_iters=args.sinkhorn_iters,
-                tie_embeddings=not args.no_tie_embeddings,
-                gradient_checkpointing=args.grad_checkpointing,
-            ).to(device)
-
-        pretrain(
-            model,
-            train_dataset,
-            val_dataset,
-            seq_len=args.seq_len,
-            batch_size=args.batch_size,
-            grad_accum_steps=args.grad_accum,
-            total_steps=args.steps,
-            optimizer=args.optimizer,
-            lr=args.lr,
-            muon_lr=args.muon_lr,
-            min_lr_ratio=args.min_lr_ratio,
-            warmup_steps=args.warmup_steps,
-            weight_decay=args.weight_decay,
-            grad_clip=args.grad_clip,
-            log_every=args.log_every,
-            eval_every=args.eval_every,
-            eval_batches=args.eval_batches,
-            save_every=args.save_every,
-            keep_step_checkpoints=args.keep_step_checkpoints,
-            checkpoint_dir=args.checkpoint_dir,
-            resume_from=resume_path,
-            hf_repo=args.hf_repo,
-            run_name=run_name,
-            hf_private=not args.public,
-            use_amp=not args.no_amp,
-            compile=not args.no_compile,
-            seed=args.seed,
+        meta_path = data_dir / "meta.json"
+        raw_vocab_size = (
+            json.loads(meta_path.read_text())["vocab_size"] if meta_path.exists() else get_tokenizer("gpt2").n_vocab
         )
+        # Pad vocab to a multiple of 64 (e.g. 50257 -> 50304) for Tensor Core-aligned output GEMMs
+        vocab_size = pad_vocab_size(raw_vocab_size)
+
+        with (
+            TokenDataset(data_dir / "train.bin") as train_dataset,
+            TokenDataset(data_dir / "val.bin") as val_dataset,
+        ):
+            if resume_path is not None:
+                model, _ = load_checkpoint(resume_path, device, gradient_checkpointing=args.grad_checkpointing)
+            else:
+                recurrent_layers = parse_recurrent_layers(args.recurrent_layers, args.n_layers)
+                model = MultiStreamTransformer(
+                    d_model=args.d_model,
+                    n_heads=args.n_heads,
+                    d_ff=args.d_ff,
+                    n_layers=args.n_layers,
+                    vocab_size=vocab_size,
+                    max_seq_len=args.seq_len,
+                    n_streams=args.n_streams,
+                    recurrent_layers=recurrent_layers,
+                    sinkhorn_iters=args.sinkhorn_iters,
+                    tie_embeddings=not args.no_tie_embeddings,
+                    gradient_checkpointing=args.grad_checkpointing,
+                ).to(device)
+
+            pretrain(
+                model,
+                train_dataset,
+                val_dataset,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                grad_accum_steps=args.grad_accum,
+                total_steps=args.steps,
+                optimizer=args.optimizer,
+                lr=args.lr,
+                muon_lr=args.muon_lr,
+                min_lr_ratio=args.min_lr_ratio,
+                warmup_steps=args.warmup_steps,
+                weight_decay=args.weight_decay,
+                grad_clip=args.grad_clip,
+                log_every=args.log_every,
+                eval_every=args.eval_every,
+                eval_batches=args.eval_batches,
+                save_every=args.save_every,
+                keep_step_checkpoints=args.keep_step_checkpoints,
+                checkpoint_dir=args.checkpoint_dir,
+                resume_from=resume_path,
+                hf_repo=args.hf_repo,
+                run_name=run_name,
+                hf_private=not args.public,
+                use_amp=not args.no_amp,
+                compile=not args.no_compile,
+                seed=args.seed,
+                rank=rank,
+                local_rank=local_rank,
+                world_size=world_size,
+            )
+    finally:
+        if is_distributed and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_main(argv: list[str] | None = None) -> None:
@@ -376,3 +416,7 @@ def compare_runs_main(argv: list[str] | None = None) -> None:
             f"{label:22s} | {last['step']:6d} | {last['tokens_seen'] / 1e6:7.2f}M | "
             f"{last['wall_time_s']:6.1f}s | {avg_tps:9,.0f} | {best_val:8.4f} | {final_val:9.4f} | {gates_str}"
         )
+
+
+if __name__ == "__main__":
+    train_main()
