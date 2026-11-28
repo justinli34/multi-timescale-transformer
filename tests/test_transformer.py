@@ -42,6 +42,7 @@ from multi_timescale_transformer.colab_runner import (
     prepare_attempt_cmd,
 )
 from multi_timescale_transformer.colab_runner import main as colab_run_main
+from multi_timescale_transformer.data import DataSource, prepare_data
 from multi_timescale_transformer.hub import _CREATED_REPOS
 from multi_timescale_transformer.modal_runner import (
     build_modal_config,
@@ -948,6 +949,48 @@ class TestMultiStreamTransformer(unittest.TestCase):
                         world_size=4,
                     )
                 self.assertFalse(ckpt1.exists())
+
+    def test_prepare_data_interleaves_unbiased_val(self) -> None:
+        # Emit uniquely identifiable 4-token docs [doc_id, doc_id, doc_id, eot] so we can verify
+        # zero overlap and that val samples across the entire stream (not just the front).
+        def fake_iter(
+            source: DataSource,
+            _enc: object,
+            *,
+            seed: int = 42,
+            shuffle_buffer_size: int = 10_000,
+        ) -> object:
+            self.assertGreater(shuffle_buffer_size, 0)
+            base = 1000 if source.name == "fineweb-edu" else (2000 if source.name == "codeparrot-python" else 3000)
+
+            def _gen() -> object:
+                for i in range(1, 500):
+                    yield [base + i, base + i, base + i, 50256]
+
+            return _gen()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "shard"
+            with patch("multi_timescale_transformer.data._iter_source_tokens", side_effect=fake_iter):
+                prepare_data(out_dir, preset="mix", train_tokens=800, val_tokens=200, seed=7, flush_size=64)
+
+            val_arr = np.fromfile(out_dir / "val.bin", dtype=np.uint16)
+            train_arr = np.fromfile(out_dir / "train.bin", dtype=np.uint16)
+            self.assertEqual(len(val_arr), 200)
+            self.assertEqual(len(train_arr), 800)
+
+            val_docs = {int(x) for x in val_arr if x != 50256}
+            train_docs = {int(x) for x in train_arr if x != 50256}
+            self.assertTrue(val_docs.isdisjoint(train_docs))
+            # Verify val sampled from both early and late documents in the stream (not front-loaded)
+            fw_val = [d - 1000 for d in val_docs if 1000 < d < 2000]
+            self.assertGreater(max(fw_val), 80)
+            self.assertLess(min(fw_val), 60)
+
+            meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["val_sampling"], "interleaved_shuffled")
+            self.assertEqual(meta["val_tokens"], 200)
+            self.assertEqual(meta["train_tokens"], 800)
 
 
 if __name__ == "__main__":

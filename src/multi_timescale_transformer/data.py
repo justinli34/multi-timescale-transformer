@@ -210,12 +210,16 @@ def _iter_source_tokens(
     source: DataSource,
     enc: tiktoken.Encoding,
     *,
+    seed: int = 42,
+    shuffle_buffer_size: int = 10_000,
     max_doc_chars: int = 100_000,
     encode_batch_size: int = 256,
 ) -> Iterator[list[int]]:
     from datasets import load_dataset
 
     ds = load_dataset(source.hf_path, source.hf_config, split="train", streaming=True)
+    if shuffle_buffer_size > 0:
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer_size)
     eot = enc.eot_token
     num_threads = os.cpu_count() or 4
     batch: list[str] = []
@@ -248,9 +252,10 @@ def prepare_data(
     val_tokens: int = 5_000_000,
     tokenizer_name: str = "gpt2",
     seed: int = 42,
+    shuffle_buffer_size: int = 10_000,
     flush_size: int = 1_000_000,
 ) -> Path:
-    """Stream, mix, and tokenize Hugging Face datasets into flat uint16 val.bin and train.bin shards."""
+    """Stream, shuffle, mix, and tokenize HF datasets into unbiased interleaved uint16 val.bin and train.bin shards."""
     assert preset in PRESETS, f"Unknown preset {preset!r}. Choose from {list(PRESETS)}"
     sources = PRESETS[preset]
     enc = get_tokenizer(tokenizer_name)
@@ -264,64 +269,107 @@ def prepare_data(
     weights /= weights.sum()
     rng = np.random.default_rng(seed)
 
-    iterators = [_iter_source_tokens(src, enc) for src in sources]
-    source_counts = [0 for _ in sources]
+    source_epochs = [0 for _ in sources]
+    iterators = [
+        _iter_source_tokens(src, enc, seed=seed + i, shuffle_buffer_size=shuffle_buffer_size)
+        for i, src in enumerate(sources)
+    ]
+    train_source_counts = [0 for _ in sources]
+    val_source_counts = [0 for _ in sources]
 
-    def write_split(path: Path, target_tokens: int, label: str) -> int:
-        written = 0
-        buf: list[int] = []
-        t0 = time.perf_counter()
-        last_log = t0
-
-        with path.open("wb") as f:
-            while written < target_tokens:
-                # Pick next source proportionally by remaining deficit relative to target mix
-                total_so_far = max(sum(source_counts), 1)
-                current_frac = np.array(source_counts, dtype=np.float64) / total_so_far
-                deficit = weights - current_frac
-                idx = int(np.argmax(deficit)) if written > 0 else int(rng.choice(len(sources), p=weights))
-
-                try:
-                    doc_tokens = next(iterators[idx])
-                except StopIteration:
-                    iterators[idx] = _iter_source_tokens(sources[idx], enc)
-                    doc_tokens = next(iterators[idx])
-
-                remaining = target_tokens - written - len(buf)
-                if len(doc_tokens) > remaining:
-                    doc_tokens = doc_tokens[:remaining]
-                buf.extend(doc_tokens)
-                source_counts[idx] += len(doc_tokens)
-
-                if len(buf) >= flush_size or written + len(buf) >= target_tokens:
-                    arr = np.asarray(buf, dtype=np.uint16)
-                    arr.tofile(f)
-                    written += len(arr)
-                    buf.clear()
-
-                    now = time.perf_counter()
-                    if now - last_log >= 10.0 or written >= target_tokens:
-                        rate = written / max(now - t0, 1e-6)
-                        pct = 100.0 * written / target_tokens
-                        print(
-                            f"[{label}] {written:,} / {target_tokens:,} tokens ({pct:.1f}%) | {rate:,.0f} tok/s",
-                            flush=True,
-                        )
-                        last_log = now
-        return written
+    train_written = 0
+    val_written = 0
+    train_buf: list[int] = []
+    val_buf: list[int] = []
+    total_target = train_tokens + val_tokens
+    t0 = time.perf_counter()
+    last_log = t0
 
     print(f"Preparing preset={preset!r} ({tokenizer_name}, vocab={enc.n_vocab}) -> {out_dir}", flush=True)
-    actual_val = write_split(val_path, val_tokens, "val")
-    actual_train = write_split(train_path, train_tokens, "train")
+    with val_path.open("wb") as f_val, train_path.open("wb") as f_train:
+        while train_written + len(train_buf) < train_tokens or val_written + len(val_buf) < val_tokens:
+            train_rem = train_tokens - (train_written + len(train_buf))
+            val_rem = val_tokens - (val_written + len(val_buf))
+            if val_rem > 0 and train_rem > 0:
+                to_val = float(rng.random()) < (val_rem / (val_rem + train_rem))
+            else:
+                to_val = val_rem > 0
 
+            split_counts = val_source_counts if to_val else train_source_counts
+            split_total = sum(split_counts)
+            if split_total > 0:
+                deficit = weights - (np.array(split_counts, dtype=np.float64) / split_total)
+                idx = int(np.argmax(deficit))
+            else:
+                idx = int(rng.choice(len(sources), p=weights))
+
+            try:
+                doc_tokens = next(iterators[idx])
+            except StopIteration:
+                source_epochs[idx] += 1
+                iterators[idx] = _iter_source_tokens(
+                    sources[idx],
+                    enc,
+                    seed=seed + idx + 1000 * source_epochs[idx],
+                    shuffle_buffer_size=shuffle_buffer_size,
+                )
+                doc_tokens = next(iterators[idx])
+
+            rem = val_rem if to_val else train_rem
+            if len(doc_tokens) > rem:
+                doc_tokens = doc_tokens[:rem]
+
+            if to_val:
+                val_buf.extend(doc_tokens)
+                val_source_counts[idx] += len(doc_tokens)
+                if len(val_buf) >= flush_size or val_written + len(val_buf) >= val_tokens:
+                    arr = np.asarray(val_buf, dtype=np.uint16)
+                    arr.tofile(f_val)
+                    val_written += len(arr)
+                    val_buf.clear()
+            else:
+                train_buf.extend(doc_tokens)
+                train_source_counts[idx] += len(doc_tokens)
+                if len(train_buf) >= flush_size or train_written + len(train_buf) >= train_tokens:
+                    arr = np.asarray(train_buf, dtype=np.uint16)
+                    arr.tofile(f_train)
+                    train_written += len(arr)
+                    train_buf.clear()
+
+            total_done = train_written + len(train_buf) + val_written + len(val_buf)
+            now = time.perf_counter()
+            if now - last_log >= 10.0 or total_done >= total_target:
+                rate = total_done / max(now - t0, 1e-6)
+                pct = 100.0 * total_done / max(total_target, 1)
+                print(
+                    f"[mix] train {train_written + len(train_buf):,}/{train_tokens:,} | "
+                    f"val {val_written + len(val_buf):,}/{val_tokens:,} ({pct:.1f}%) | {rate:,.0f} tok/s",
+                    flush=True,
+                )
+                last_log = now
+
+        if val_buf:
+            arr = np.asarray(val_buf, dtype=np.uint16)
+            arr.tofile(f_val)
+            val_written += len(arr)
+        if train_buf:
+            arr = np.asarray(train_buf, dtype=np.uint16)
+            arr.tofile(f_train)
+            train_written += len(arr)
+
+    source_counts = [t + v for t, v in zip(train_source_counts, val_source_counts, strict=True)]
     total_written = max(sum(source_counts), 1)
+    total_val = max(sum(val_source_counts), 1)
     meta = {
         "preset": preset,
         "tokenizer": tokenizer_name,
         "vocab_size": enc.n_vocab,
         "dtype": "uint16",
-        "val_tokens": actual_val,
-        "train_tokens": actual_train,
+        "seed": seed,
+        "shuffle_buffer_size": shuffle_buffer_size,
+        "val_sampling": "interleaved_shuffled",
+        "val_tokens": val_written,
+        "train_tokens": train_written,
         "sources": [
             {
                 "name": s.name,
@@ -330,13 +378,15 @@ def prepare_data(
                 "target_weight": float(w),
                 "actual_tokens": count,
                 "actual_weight": count / total_written,
+                "val_weight": v_count / total_val,
             }
-            for s, w, count in zip(sources, weights, source_counts, strict=True)
+            for s, w, count, v_count in zip(sources, weights, source_counts, val_source_counts, strict=True)
         ],
     }
     meta_path = out_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, indent=2))
     print(
-        f"Wrote {val_path} ({actual_val:,} tokens), {train_path} ({actual_train:,} tokens), and {meta_path}", flush=True
+        f"Wrote {val_path} ({val_written:,} tokens), {train_path} ({train_written:,} tokens), and {meta_path}",
+        flush=True,
     )
     return out_dir
