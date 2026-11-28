@@ -11,6 +11,14 @@ _REMOTE_BOOTSTRAP = """
 import importlib.util, json, os, subprocess, sys, zipfile
 from pathlib import Path
 
+hf_tmp = Path("/content/.hf_token")
+if hf_tmp.exists():
+    hf_dst = Path("/root/.cache/huggingface/token")
+    hf_dst.parent.mkdir(parents=True, exist_ok=True)
+    hf_dst.write_bytes(hf_tmp.read_bytes())
+    hf_dst.chmod(0o600)
+    hf_tmp.unlink()
+
 mst_dir = Path("/content/mst")
 mst_dir.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile("/content/mst_pkg.zip") as z:
@@ -94,11 +102,11 @@ def main(argv: list[str] | None = None) -> None:
             _run_colab(new_args)
             created_session = True
 
-        # Option 1: upload cached HF token file directly (never appears in CLI args/history)
+        # Option 1: upload cached HF token file to /content/.hf_token (bootstrap moves it to ~/.cache/huggingface/token)
         if not args.no_hf_token:
             token_path = Path(HF_TOKEN_PATH)
             if token_path.exists():
-                _run_colab(["upload", "-s", args.session, str(token_path), "/root/.cache/huggingface/token"])
+                _run_colab(["upload", "-s", args.session, str(token_path), "/content/.hf_token"])
             else:
                 print(
                     f"[colab-run] warning: HF token not found at {token_path} (run `uv run hf auth login`)", flush=True
