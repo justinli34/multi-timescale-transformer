@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -282,26 +284,34 @@ class TestMultiStreamTransformer(unittest.TestCase):
                 initial_loss = evaluate_dataset(model, val_ds, batch_size=4, seq_len=16, max_batches=5)
 
                 # Train 6 steps with Muon + AdamW and checkpointing
-                pretrain(
-                    model,
-                    train_ds,
-                    val_ds,
-                    seq_len=16,
-                    batch_size=4,
-                    grad_accum_steps=2,
-                    total_steps=6,
-                    optimizer="muon",
-                    lr=3e-3,
-                    min_lr_ratio=0.1,
-                    warmup_steps=2,
-                    log_every=2,
-                    eval_every=3,
-                    eval_batches=5,
-                    save_every=3,
-                    keep_step_checkpoints=True,
-                    checkpoint_dir=ckpt_dir,
-                    compile=False,
-                )
+                stdout_buf = io.StringIO()
+                with contextlib.redirect_stdout(stdout_buf):
+                    pretrain(
+                        model,
+                        train_ds,
+                        val_ds,
+                        seq_len=16,
+                        batch_size=4,
+                        grad_accum_steps=2,
+                        total_steps=6,
+                        optimizer="muon",
+                        lr=3e-3,
+                        min_lr_ratio=0.1,
+                        warmup_steps=2,
+                        log_every=2,
+                        eval_every=3,
+                        eval_batches=5,
+                        save_every=3,
+                        keep_step_checkpoints=True,
+                        checkpoint_dir=ckpt_dir,
+                        compile=False,
+                    )
+                printed_steps = [
+                    int(line.split()[1].split("/")[0])
+                    for line in stdout_buf.getvalue().splitlines()
+                    if line.startswith("step ")
+                ]
+                self.assertEqual(printed_steps, [2, 3, 4, 6])
                 self.assertTrue((ckpt_dir / "latest.pt").exists())
                 self.assertTrue((ckpt_dir / "best.pt").exists())
                 self.assertTrue((ckpt_dir / "step_0000003.pt").exists())

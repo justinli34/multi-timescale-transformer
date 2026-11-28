@@ -333,6 +333,12 @@ def pretrain(
                         best_val_loss=best_val_loss,
                         train_config=train_config,
                     )
+            else:
+                print(
+                    f"step {step:6d}/{total_steps} | train loss {last_train_loss:.4f} | "
+                    f"lr {current_lr:.2e} | {tok_per_sec:,.0f} tok/s",
+                    flush=True,
+                )
 
             _append_metrics(metrics_path, record)
             t_interval = time.perf_counter()

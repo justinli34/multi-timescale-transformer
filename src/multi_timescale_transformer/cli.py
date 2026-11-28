@@ -89,7 +89,7 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--keep-step-checkpoints", action="store_true")
     parser.add_argument(
-        "--log-every", type=int, default=25, help="Append train metrics to metrics.jsonl every N steps."
+        "--log-every", type=int, default=25, help="Print train metrics and append to metrics.jsonl every N steps."
     )
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-batches", type=int, default=50)
