@@ -3,13 +3,19 @@
 PyTorch implementation of a shared-backbone Multi-Stream Transformer with:
 
 - **Manifold-Constrained Hyper-Connections (mHC)** for dynamic $N \to 1$ read, shared Attention/MLP compute, and doubly stochastic ($N \times N$ Sinkhorn-Knopp) $1 \to N$ stream mixing across depth.
-- **Learned Per-Stream Temporal Gating** ($S_{t,i} = (1 - g_{t,i}) S_{t-1,i} + g_{t,i} \tilde{S}_{t,i}$) computed via a chunked Tensor-Core associative scan with custom autograd backward, configurable across all layers, mid-stack layers, or disabled for pure mHC ablations.
-- **Modern Transformer Backbone**: RoPE, Flash Attention (`F.scaled_dot_product_attention`), SwiGLU MLP, RMSNorm, tied embeddings, chunked unembed + cross-entropy, activation/gradient checkpointing, `bf16` mixed precision (with `fp32` master weights), Muon + AdamW hybrid optimization, and per-layer `torch.compile`.
+- **Learned Per-Stream Temporal Gating** ($S_{t,i} = (1 - g_{t,i}) S_{t-1,i} + g_{t,i} \tilde{S}_{t,i}$) computed via a chunked Tensor-Core associative scan with custom autograd backward, configurable across middle-half layers (`mid`, default), all layers (`all`), or disabled (`none`) for pure mHC ablations.
+- **Modern Transformer Backbone**: RoPE, Flash Attention (`F.scaled_dot_product_attention`), SwiGLU MLP, RMSNorm, tied embeddings, chunked unembed + cross-entropy, activation/gradient checkpointing, `bf16` mixed precision (`fp32` master weights), Muon + AdamW hybrid optimization, and per-layer `torch.compile`.
 
 ## Setup
 
 ```bash
 uv sync
+```
+
+For Colab + Hugging Face Hub runs (one-time setup):
+```bash
+uv tool install google-colab-cli
+uv run hf auth login
 ```
 
 ## Project Scripts
@@ -19,82 +25,75 @@ All scripts are registered under `[project.scripts]` in `pyproject.toml`:
 - `train` — pretrain with Muon+AdamW, atomic checkpointing, `metrics.jsonl` logging, and optional HF Hub sync/resume
 - `test` — evaluate validation loss/perplexity, inspect per-layer stream gate distributions, and sample text
 - `compare-runs` — print a side-by-side summary table from `metrics.jsonl` logs
-- `colab-run` — provision a Colab GPU VM, upload cached HF token + repo, stream a remote command live, and auto-stop the VM
+- `colab-run` — provision a Colab VM, upload cached HF token + repo, stream a remote command live, and auto-stop the VM
 
 ---
 
-## Workflow
+## Default Architecture & Pretraining Config (~125M Params, 3B Tokens)
 
-### 1. Prepare Tokenized Shards (`prepare-data`)
-Streams and tokenizes with `tiktoken` (`gpt2`) into flat `uint16` memory-mapped `train.bin` and `val.bin` shards.
-- `--preset mix` *(default)*: 65% `HuggingFaceFW/fineweb-edu` (`sample-10BT`), 25% `codeparrot/codeparrot-clean` (Python), 10% `HuggingFaceTB/finemath` (`finemath-4plus`)
-- `--preset fineweb`: 100% `HuggingFaceFW/fineweb-edu` (`sample-10BT`)
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| Model size | `d_model=768, n_heads=12, d_ff=2048, n_layers=12` | **125.4M** total (**86.8M** non-embedding, tied `gpt2` vocab padded to `50304`) |
+| Streams & recurrence | `n_streams=4, recurrent_layers=mid` | Middle half: layers `(3, 4, 5, 6, 7, 8)` |
+| Context & batch | `seq_len=1024, batch_size=16, grad_accum=8` | **131,072 tok/step** $\times$ `23,000` steps $\approx$ **3.01B tokens** |
+| Optimizer & schedule | `optimizer=muon, lr=6e-4, warmup=500, min_lr_ratio=0.1` | Muon (`match_rms_adamw`) on shared 2D Attention/MLP weights; fused AdamW on embeddings, norms, and stream routing/gating |
+| Checkpointing & logs | `save_every=1000, eval_every=500, log_every=25` | Atomic `latest.pt`, `best.pt`, and `metrics.jsonl` synced to HF Hub |
+
+---
+
+## End-to-End Pretraining Example (125M × 3B Tokens on Colab + HF Hub)
+
+`colab-run` automatically uploads `~/.cache/huggingface/token` to `/root/.cache/huggingface/token` (never putting your token in shell args or CLI history), installs the repo on the VM, streams live output to your terminal, and tears down the VM in `finally:` when done.
+
+### Step 1: Prepare & Upload the 3B-Token Mix Shard Once (Colab CPU, ~0.05 CUs)
+Uses a cheap CPU VM (`--gpu none --high-mem`, ~0.08 CU/hr) to stream & tokenize 65% `fineweb-edu` + 25% `codeparrot-python` + 10% `finemath` (3B train + 10M val $\approx$ 6.0 GB) and push once to a private HF dataset repo:
 
 ```bash
-# Quick local smoke shard (10M train / 1M val)
-uv run prepare-data --out-dir data --train-tokens 10000000 --val-tokens 1000000
-
-# FineWeb-Edu only
-uv run prepare-data --out-dir data_fw --preset fineweb --train-tokens 100000000 --val-tokens 2000000
-
-# Full 2B-token mix pushed once to a private HF dataset repo
-uv run prepare-data --out-dir data --preset mix --train-tokens 2000000000 --val-tokens 5000000 --hf-repo <user>/mst-data --hf-subdir mix-2b
+uv run colab-run --gpu none --high-mem -- prepare-data --out-dir /content/data --preset mix --hf-repo justinli34/mst-data --hf-subdir mix-3b
 ```
 
-### 2. Pretrain with Checkpointing, Metrics & HF Hub Sync (`train`)
-Uses Muon + AdamW by default (`--optimizer muon|adamw`; Muon runs only on shared 2D Attention/MLP weights while embeddings, norms, and stream routing/gating stay on AdamW). Saves:
-- `latest.pt` every `--save-every` steps & `best.pt` on improved validation loss (atomic writes)
-- `metrics.jsonl` every `--log-every` steps (`step`, `tokens_seen`, `wall_time_s`, `train_loss`, `val_loss`, `val_ppl`, `lr`, `tok_per_sec`, `stream_gates_mean`, `stream_gates_per_layer`)
-- Optional automatic HF Hub push (`--hf-repo`), shard pull (`--hf-data-repo`), and auto-resume (`--resume-hf`)
+*(Other options: `--preset fineweb` for 100% FineWeb-Edu, or `--train-tokens 5000000000 --hf-subdir mix-5b` for a 5B shard.)*
+
+### Step 2: Pretrain the 3 Parameter-Matched 125M Models on Colab A100
+Each command pulls `mix-3b` from HF Hub, syncs `latest.pt`, `best.pt`, and `metrics.jsonl` back to `justinli34/mst-runs/<run_name>/` every 1,000 steps, and auto-resumes from HF if re-run after a disconnect (`--resume-hf`):
 
 ```bash
-# 1) Multi-Stream (mid-stack recurrence: layers 2..6 of 10, default --seq-len 1024, 65k tok/step)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_mid --recurrent-layers mid --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
+# 1) Flagship: Multi-Stream with mid-stack temporal gating (125.39M params, layers 3..8 recurrent)
+uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-3b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --resume-hf
 
-# 2) Multi-Stream (all layers recurrent)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/multistream_all --recurrent-layers all --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
+# 2) Ablation: 4-stream mHC only, no temporal gating (125.37M params)
+uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-3b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/mhc_only --recurrent-layers none --resume-hf
 
-# 3) mHC-only ablation (4 streams, no temporal gating)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/mhc_only --n-streams 4 --recurrent-layers none --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
-
-# 4) Parameter-matched single-stream baseline (1 stream, no temporal gates)
-uv run train --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir checkpoints/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 1472 --steps 30500 --batch-size 16 --grad-accum 4 --seq-len 1024 --resume-hf
-
-# Local resume, gradient checkpointing (lower VRAM), or pure AdamW:
-uv run train --data-dir data --checkpoint-dir checkpoints/multistream_mid --resume checkpoints/multistream_mid/latest.pt --grad-checkpointing --optimizer adamw
+# 3) Baseline: Matched single-stream Transformer (125.41M params; d_ff=2112 matches total params)
+uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-3b --hf-repo justinli34/mst-runs --checkpoint-dir /content/ckpts/baseline_1stream --n-streams 1 --recurrent-layers none --d-ff 2112 --resume-hf
 ```
 
-### 3. Evaluate, Inspect Gate Dynamics & Compare Runs (`test`, `compare-runs`)
+*(Additional variants/flags: `--recurrent-layers all` for all-layer recurrence, `--grad-checkpointing` to reduce VRAM, `--optimizer adamw` for pure AdamW, or `--resume checkpoints/<run>/latest.pt` for local resume.)*
+
+### Step 3: Evaluate, Inspect Gate Dynamics & Compare Runs
+Pull checkpoints or `metrics.jsonl` from HF Hub anytime (locally on your GPU or on Colab):
 
 ```bash
-# Evaluate a local checkpoint
+# Pull best.pt from HF Hub, compute val loss/ppl, print per-layer gate stats, and sample code
+uv run test --hf-repo justinli34/mst-runs --run-name multistream_mid --data-dir data --prompt "def binary_search(arr, target):"
+
+# Or evaluate a local checkpoint
 uv run test --checkpoint checkpoints/multistream_mid/best.pt --data-dir data --prompt "def binary_search(arr, target):"
 
-# Pull and evaluate directly from HF Hub
-uv run test --hf-repo <user>/mst-runs --run-name multistream_mid --data-dir data --prompt "def binary_search(arr, target):"
-
-# Compare saved metrics.jsonl logs side by side
+# Print side-by-side summary table from metrics.jsonl logs
 uv run compare-runs runs/colab_quick/baseline_1stream.jsonl runs/colab_quick/multistream_mid.jsonl runs/colab_quick/multistream_all.jsonl
 ```
 
-### 4. One-Command Colab A100 Runs (`colab-run`)
+---
 
-Install `google-colab-cli` once (`uv tool install google-colab-cli`) and log into Hugging Face locally (`uv run hf auth login`).
-
-`colab-run` provisions the GPU VM, uploads your cached `~/.cache/huggingface/token` directly to `/root/.cache/huggingface/token` (never putting the token in shell args or CLI history logs), bundles & installs the repo, streams live training output to your terminal, and **always stops the VM on exit** (pass `--keep` to leave it running, or `--reuse` to attach to an existing session):
+## Local Smoke Test, Unit Tests & Profiling
 
 ```bash
-# Step 1: Prepare a 2B-token shard on Colab and push once to HF Hub
-uv run colab-run --gpu A100 -- prepare-data --out-dir /content/data --preset mix --train-tokens 2000000000 --val-tokens 5000000 --hf-repo <user>/mst-data --hf-subdir mix-2b
+# Quick local smoke shard & short run
+uv run prepare-data --out-dir data --train-tokens 10000000 --val-tokens 1000000
+uv run train --data-dir data --checkpoint-dir checkpoints/smoke --d-model 512 --n-heads 8 --d-ff 1408 --n-layers 10 --seq-len 512 --batch-size 8 --grad-accum 2 --steps 50
 
-# Step 2: Pretrain on Colab A100 (pulls shard from HF, syncs checkpoints & metrics.jsonl back to HF, auto-stops VM)
-uv run colab-run --gpu A100 -- train --data-dir /content/data --hf-data-repo <user>/mst-data --hf-data-subdir mix-2b --hf-repo <user>/mst-runs --checkpoint-dir /content/ckpts/multistream_mid --steps 30500 --resume-hf
-```
-
-### 5. Unit Tests & Profiling
-
-```bash
-# Run unit tests, lint, and type checks
+# Unit tests, lint, and type checks
 uv run python -m unittest discover -s tests -v
 uv run ruff check src tests
 uv run ty check src tests

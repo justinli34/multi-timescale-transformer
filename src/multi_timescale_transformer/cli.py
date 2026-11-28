@@ -44,7 +44,7 @@ def prepare_data_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("data"))
     parser.add_argument("--preset", choices=sorted(PRESETS), default="mix")
     parser.add_argument("--train-tokens", type=int, default=3_000_000_000)
-    parser.add_argument("--val-tokens", type=int, default=5_000_000)
+    parser.add_argument("--val-tokens", type=int, default=10_000_000)
     parser.add_argument("--tokenizer", default="gpt2")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hf-repo", default=None, help="Optional HF dataset repo (e.g. user/mst-data) to push shard.")
@@ -94,11 +94,11 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-batches", type=int, default=50)
 
-    # Model architecture (~59M params default with tied gpt2 embeddings: d_model=512, n_layers=10)
-    parser.add_argument("--d-model", type=int, default=512)
-    parser.add_argument("--n-heads", type=int, default=8)
-    parser.add_argument("--d-ff", type=int, default=1408)
-    parser.add_argument("--n-layers", type=int, default=10)
+    # Model architecture (~125M params default with tied gpt2 embeddings: d_model=768, n_layers=12)
+    parser.add_argument("--d-model", type=int, default=768)
+    parser.add_argument("--n-heads", type=int, default=12)
+    parser.add_argument("--d-ff", type=int, default=2048)
+    parser.add_argument("--n-layers", type=int, default=12)
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--n-streams", type=int, default=4)
     parser.add_argument(
@@ -110,17 +110,17 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-tie-embeddings", action="store_true")
     parser.add_argument("--grad-checkpointing", action="store_true")
 
-    # Optimization
+    # Optimization (131,072 tok/step x 23,000 steps = ~3.01B tokens)
     parser.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
-    parser.add_argument("--steps", type=int, default=15_000)
+    parser.add_argument("--steps", type=int, default=23_000)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument(
         "--muon-lr", type=float, default=None, help="Override Muon LR (defaults to --lr via match_rms_adamw)."
     )
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
-    parser.add_argument("--warmup-steps", type=int, default=300)
+    parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--no-amp", action="store_true")
