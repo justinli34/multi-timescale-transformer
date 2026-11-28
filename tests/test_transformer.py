@@ -1,0 +1,465 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from multi_timescale_transformer import (
+    MultiStreamTransformer,
+    TokenDataset,
+    evaluate,
+    evaluate_dataset,
+    generate,
+    load_checkpoint,
+    measure_dataset_gates,
+    measure_stream_gates,
+    pretrain,
+    push_data_dir,
+    push_run_files,
+    train,
+)
+from multi_timescale_transformer.cli import parse_recurrent_layers, test_main, train_main
+from multi_timescale_transformer.hub import _CREATED_REPOS
+from multi_timescale_transformer.transformer import (
+    TemporalGate,
+    chunked_cross_entropy,
+    parallel_scan,
+    sinkhorn_knopp,
+)
+
+
+class TestMultiStreamTransformer(unittest.TestCase):
+    def test_sinkhorn_knopp_doubly_stochastic(self) -> None:
+        torch.manual_seed(0)
+        logits = torch.randn(2, 8, 4, 4)
+        M = sinkhorn_knopp(logits, n_iters=20)
+        self.assertTrue((M > 0).all())
+        torch.testing.assert_close(M.sum(dim=-1), torch.ones(2, 8, 4), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(M.sum(dim=-2), torch.ones(2, 8, 4), atol=1e-4, rtol=1e-4)
+
+    def test_parallel_scan_matches_sequential_recurrence(self) -> None:
+        torch.manual_seed(0)
+        # Test both <= chunk_size (64) and > chunk_size (including non-multiples and exact zeros in `a`)
+        for seq_len in (1, 2, 5, 16, 64, 100, 145):
+            a = torch.rand(2, seq_len, 4, 1, requires_grad=True)
+            b = torch.randn(2, seq_len, 4, 16, requires_grad=True)
+            # Inject exact zeros in `a` to verify segsum handles log(0) = -inf with zero NaNs
+            a_zero = a.clone()
+            if seq_len > 3:
+                with torch.no_grad():
+                    a_zero[:, 0] = 0.0
+                    a_zero[:, seq_len // 2] = 0.0
+            a_in = a_zero.detach().requires_grad_(True)
+            b_in = b.detach().requires_grad_(True)
+
+            fast = parallel_scan(a_in, b_in)
+
+            a_ref = a_zero.detach().requires_grad_(True)
+            b_ref = b.detach().requires_grad_(True)
+            states = []
+            h = torch.zeros(2, 4, 16)
+            for t in range(seq_len):
+                h = a_ref[:, t] * h + b_ref[:, t]
+                states.append(h)
+            ref = torch.stack(states, dim=1)
+
+            torch.testing.assert_close(fast, ref, atol=1e-5, rtol=1e-5)
+
+            # Verify custom backward matches sequential autograd exactly
+            grad_out = torch.randn_like(fast)
+            fast.backward(grad_out)
+            ref.backward(grad_out)
+            assert a_in.grad is not None and a_ref.grad is not None
+            assert b_in.grad is not None and b_ref.grad is not None
+            torch.testing.assert_close(a_in.grad, a_ref.grad, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(b_in.grad, b_ref.grad, atol=1e-4, rtol=1e-4)
+
+    def test_temporal_gate_parallel_equals_step_by_step(self) -> None:
+        torch.manual_seed(1)
+        gate = TemporalGate(d_model=16, n_streams=4)
+        X = torch.randn(2, 13, 4, 16, requires_grad=True)
+
+        S_parallel, g_parallel = gate(X)
+
+        state: torch.Tensor | None = None
+        S_steps, g_steps = [], []
+        for t in range(X.size(1)):
+            s_t, g_t = gate(X[:, t : t + 1], prev_state=state)
+            state = s_t[:, 0]
+            S_steps.append(s_t)
+            g_steps.append(g_t)
+        S_seq = torch.cat(S_steps, dim=1)
+        g_seq = torch.cat(g_steps, dim=1)
+
+        torch.testing.assert_close(S_parallel, S_seq, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(g_parallel, g_seq, atol=1e-6, rtol=1e-6)
+
+        S_parallel.sum().backward()
+        self.assertIsNotNone(X.grad)
+        self.assertIsNotNone(gate.W_gate.grad)
+        assert gate.b_gate.grad is not None
+        self.assertTrue(gate.b_gate.grad.abs().sum().item() > 0)
+
+    def test_causality(self) -> None:
+        torch.manual_seed(2)
+        model = MultiStreamTransformer(
+            d_model=32,
+            n_heads=4,
+            d_ff=64,
+            n_layers=3,
+            vocab_size=50,
+            max_seq_len=16,
+            n_streams=4,
+        )
+        model.eval()
+        tokens = torch.randint(0, 50, (2, 12))
+        logits_orig = model(tokens)
+
+        tokens_mut = tokens.clone()
+        tokens_mut[:, 7:] = (tokens_mut[:, 7:] + 1) % 50
+        logits_mut = model(tokens_mut)
+
+        torch.testing.assert_close(logits_orig[:, :7], logits_mut[:, :7], atol=1e-5, rtol=1e-5)
+
+    def test_tied_embeddings_and_gradient_checkpointing(self) -> None:
+        tied = MultiStreamTransformer(
+            d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=100, max_seq_len=16, tie_embeddings=True
+        )
+        untied = MultiStreamTransformer(
+            d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=100, max_seq_len=16, tie_embeddings=False
+        )
+        self.assertIsNone(tied.W_unembed)
+        self.assertIsNotNone(untied.W_unembed)
+        self.assertEqual(
+            sum(p.numel() for p in untied.parameters()) - sum(p.numel() for p in tied.parameters()),
+            32 * 100,
+        )
+
+        # Gradient checkpointing must match non-checkpointed forward & backward
+        torch.manual_seed(0)
+        tokens = torch.randint(0, 100, (2, 12))
+        ckpt_model = MultiStreamTransformer(
+            d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=100, max_seq_len=16, gradient_checkpointing=True
+        )
+        ckpt_model.load_state_dict(tied.state_dict())
+
+        tied(tokens).sum().backward()
+        ckpt_model(tokens).sum().backward()
+        for p1, p2 in zip(tied.parameters(), ckpt_model.parameters(), strict=True):
+            assert p1.grad is not None and p2.grad is not None
+            torch.testing.assert_close(p1.grad, p2.grad, atol=1e-5, rtol=1e-5)
+
+    def test_recurrent_layer_configurations_and_cli_parser(self) -> None:
+        self.assertEqual(parse_recurrent_layers("all", 6), (0, 1, 2, 3, 4, 5))
+        self.assertEqual(parse_recurrent_layers("mid", 12), (4, 5, 6, 7))
+        self.assertEqual(parse_recurrent_layers("none", 6), ())
+        self.assertEqual(parse_recurrent_layers("1, 3, 5", 6), (1, 3, 5))
+
+        tokens = torch.randint(0, 32, (2, 10))
+        for recurrent_layers, expected_n in ((None, 4), ((1, 2), 2), ((), 0)):
+            model = MultiStreamTransformer(
+                d_model=32,
+                n_heads=4,
+                d_ff=64,
+                n_layers=4,
+                vocab_size=32,
+                max_seq_len=16,
+                n_streams=4,
+                recurrent_layers=recurrent_layers,
+            )
+            logits, gates = model(tokens, return_gates=True)
+            self.assertEqual(logits.shape, (2, 10, 32))
+            self.assertEqual(gates.shape, (expected_n, 2, 10, 4))
+
+            rebuilt = MultiStreamTransformer(**model.config)
+            rebuilt.load_state_dict(model.state_dict())
+
+    def test_parameter_groups_muon_isolation(self) -> None:
+        model = MultiStreamTransformer(
+            d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=64, max_seq_len=16, n_streams=4
+        )
+        muon_p, adamw_decay, adamw_nodecay = model.parameter_groups()
+        all_ids = [id(p) for p in model.parameters()]
+        grouped_ids = [id(p) for p in muon_p + adamw_decay + adamw_nodecay]
+        self.assertEqual(len(grouped_ids), len(set(grouped_ids)))
+        self.assertEqual(set(grouped_ids), set(all_ids))
+        # 4 matrices per layer (W_QKV, W_O, W_gate_up, W_down) x 2 layers = 8 Muon matrices
+        self.assertEqual(len(muon_p), 8)
+        muon_id_set = {id(p) for p in muon_p}
+        # Routing, gating, and embeddings must NOT go to Muon
+        self.assertNotIn(id(model.token_embeddings.weight), muon_id_set)
+        for name, p in model.named_parameters():
+            if name.endswith((".W_dyn", ".W_gate", ".b_mix", ".W_read")):
+                self.assertNotIn(id(p), muon_id_set)
+
+    def test_chunked_cross_entropy_matches_exact(self) -> None:
+        torch.manual_seed(7)
+        hidden = torch.randn(3, 17, 32, requires_grad=True)
+        weight = torch.randn(64, 32, requires_grad=True)
+        targets = torch.randint(0, 64, (3, 17))
+
+        # Test chunk_size smaller than total tokens (3*17=51, chunk=16 -> 4 uneven chunks)
+        loss_chunked = chunked_cross_entropy(hidden, targets, weight, chunk_size=16)
+        loss_chunked.backward()
+        assert hidden.grad is not None and weight.grad is not None
+        gh_chunked, gw_chunked = hidden.grad.clone(), weight.grad.clone()
+
+        hidden_ref = hidden.detach().clone().requires_grad_(True)
+        weight_ref = weight.detach().clone().requires_grad_(True)
+        loss_ref = F.cross_entropy(F.linear(hidden_ref, weight_ref).flatten(0, 1), targets.flatten())
+        loss_ref.backward()
+        assert hidden_ref.grad is not None and weight_ref.grad is not None
+
+        torch.testing.assert_close(loss_chunked, loss_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(gh_chunked, hidden_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(gw_chunked, weight_ref.grad, atol=1e-5, rtol=1e-5)
+
+        # Also verify model(tokens, targets) matches F.cross_entropy(model(tokens), targets)
+        model = MultiStreamTransformer(d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=64, max_seq_len=17)
+        tokens = torch.randint(0, 64, (2, 17))
+        t2 = torch.randint(0, 64, (2, 17))
+        torch.testing.assert_close(
+            model(tokens, t2, ce_chunk_size=10),
+            F.cross_entropy(model(tokens).flatten(0, 1), t2.flatten()),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    def test_torch_compile_graph_breaks(self) -> None:
+        model = MultiStreamTransformer(
+            d_model=32,
+            n_heads=4,
+            d_ff=64,
+            n_layers=2,
+            vocab_size=32,
+            max_seq_len=16,
+            n_streams=4,
+        )
+        compiled = torch.compile(model, backend="aot_eager", fullgraph=True)
+        tokens = torch.randint(0, 32, (2, 10))
+        targets = torch.randint(0, 32, (2, 10))
+        loss = compiled(tokens, targets)
+        loss.backward()
+        self.assertEqual(loss.ndim, 0)
+
+    def test_pretrain_checkpoint_resume_and_cli(self) -> None:
+        torch.manual_seed(4)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            data_dir = tmp_dir / "data"
+            ckpt_dir = tmp_dir / "ckpts"
+            data_dir.mkdir()
+
+            # Write small synthetic repeating uint16 token shards
+            pattern = np.tile(np.arange(32, dtype=np.uint16), 200)
+            pattern.tofile(data_dir / "train.bin")
+            pattern[:1024].tofile(data_dir / "val.bin")
+            (data_dir / "meta.json").write_text('{"vocab_size": 32}')
+
+            train_ds = TokenDataset(data_dir / "train.bin")
+            val_ds = TokenDataset(data_dir / "val.bin")
+            try:
+                model = MultiStreamTransformer(
+                    d_model=32, n_heads=4, d_ff=64, n_layers=2, vocab_size=32, max_seq_len=16, n_streams=4
+                ).to(device)
+                initial_loss = evaluate_dataset(model, val_ds, batch_size=4, seq_len=16, max_batches=5)
+
+                # Train 6 steps with Muon + AdamW and checkpointing
+                pretrain(
+                    model,
+                    train_ds,
+                    val_ds,
+                    seq_len=16,
+                    batch_size=4,
+                    grad_accum_steps=2,
+                    total_steps=6,
+                    optimizer="muon",
+                    lr=3e-3,
+                    min_lr_ratio=0.1,
+                    warmup_steps=2,
+                    log_every=2,
+                    eval_every=3,
+                    eval_batches=5,
+                    save_every=3,
+                    keep_step_checkpoints=True,
+                    checkpoint_dir=ckpt_dir,
+                    compile=False,
+                )
+                self.assertTrue((ckpt_dir / "latest.pt").exists())
+                self.assertTrue((ckpt_dir / "best.pt").exists())
+                self.assertTrue((ckpt_dir / "step_0000003.pt").exists())
+                self.assertTrue((ckpt_dir / "step_0000006.pt").exists())
+                self.assertTrue((ckpt_dir / "metrics.jsonl").exists())
+
+                # Resume from step 6 -> step 10
+                resumed_model, ckpt = load_checkpoint(ckpt_dir / "latest.pt", device)
+                self.assertEqual(ckpt["step"], 6)
+                metrics = pretrain(
+                    resumed_model,
+                    train_ds,
+                    val_ds,
+                    seq_len=16,
+                    batch_size=4,
+                    total_steps=10,
+                    optimizer="muon",
+                    lr=3e-3,
+                    min_lr_ratio=0.1,
+                    warmup_steps=2,
+                    log_every=2,
+                    eval_every=4,
+                    eval_batches=5,
+                    save_every=4,
+                    checkpoint_dir=ckpt_dir,
+                    resume_from=ckpt_dir / "latest.pt",
+                    compile=False,
+                )
+                self.assertLess(metrics["best_val_loss"], initial_loss)
+
+                # Verify metrics.jsonl has monotonically increasing steps, tokens_seen, and wall_time_s across resume
+                records = [json.loads(line) for line in (ckpt_dir / "metrics.jsonl").read_text().splitlines()]
+                self.assertGreaterEqual(len(records), 5)
+                steps = [r["step"] for r in records]
+                tokens_hist = [r["tokens_seen"] for r in records]
+                wall_hist = [r["wall_time_s"] for r in records]
+                self.assertEqual(steps, sorted(steps))
+                self.assertEqual(tokens_hist, sorted(tokens_hist))
+                self.assertEqual(wall_hist, sorted(wall_hist))
+                self.assertTrue(any("val_loss" in r and "stream_gates_mean" in r for r in records))
+
+                gate_mean, gate_std = measure_dataset_gates(
+                    resumed_model, val_ds, batch_size=4, seq_len=16, max_batches=5
+                )
+                self.assertEqual(gate_mean.shape, (2, 4))
+                self.assertEqual(gate_std.shape, (2, 4))
+
+                # Sampling smoke test
+                prompt = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device=device)
+                sampled = generate(resumed_model, prompt, max_new_tokens=6, temperature=0.8, top_k=8)
+                self.assertEqual(sampled.shape, (1, 10))
+            finally:
+                train_ds.close()
+                val_ds.close()
+
+            # CLI smoke test (train_main + test_main)
+            cli_ckpt_dir = tmp_dir / "cli_ckpts"
+            train_main(
+                [
+                    "--data-dir",
+                    str(data_dir),
+                    "--checkpoint-dir",
+                    str(cli_ckpt_dir),
+                    "--d-model",
+                    "32",
+                    "--n-heads",
+                    "4",
+                    "--d-ff",
+                    "64",
+                    "--n-layers",
+                    "2",
+                    "--seq-len",
+                    "16",
+                    "--n-streams",
+                    "4",
+                    "--recurrent-layers",
+                    "mid",
+                    "--steps",
+                    "4",
+                    "--batch-size",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--eval-every",
+                    "2",
+                    "--eval-batches",
+                    "4",
+                    "--save-every",
+                    "2",
+                    "--no-compile",
+                ]
+            )
+            test_main(
+                [
+                    "--checkpoint",
+                    str(cli_ckpt_dir / "best.pt"),
+                    "--data-dir",
+                    str(data_dir),
+                    "--batch-size",
+                    "4",
+                    "--max-batches",
+                    "4",
+                ]
+            )
+
+    def test_hub_push_helpers(self) -> None:
+        _CREATED_REPOS.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "meta.json").write_text('{"vocab_size": 50257}')
+            (d / "val.bin").write_bytes(b"\x00\x01")
+            (d / "train.bin").write_bytes(b"\x02\x03")
+            (d / "latest.pt").write_bytes(b"ckpt")
+            (d / "best.pt").write_bytes(b"best")
+            (d / "metrics.jsonl").write_text('{"step": 10}\n')
+
+            mock_api = MagicMock()
+            with patch("multi_timescale_transformer.hub.HfApi", return_value=mock_api):
+                push_data_dir(d, "user/mst-data", subdir="mix-1b", private=True)
+                mock_api.create_repo.assert_called_once_with(
+                    repo_id="user/mst-data", repo_type="dataset", private=True, exist_ok=True
+                )
+                data_ops = mock_api.create_commit.call_args.kwargs["operations"]
+                self.assertEqual(
+                    [op.path_in_repo for op in data_ops],
+                    ["mix-1b/meta.json", "mix-1b/val.bin", "mix-1b/train.bin"],
+                )
+
+                push_run_files(
+                    d, "user/mst-runs", "multistream_mid", ["latest.pt", "best.pt", "metrics.jsonl"], step=10
+                )
+                run_ops = mock_api.create_commit.call_args.kwargs["operations"]
+                self.assertEqual(
+                    [op.path_in_repo for op in run_ops],
+                    ["multistream_mid/latest.pt", "multistream_mid/best.pt", "multistream_mid/metrics.jsonl"],
+                )
+
+    def test_train_and_eval_smoke(self) -> None:
+        torch.manual_seed(3)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = MultiStreamTransformer(
+            d_model=32,
+            n_heads=4,
+            d_ff=64,
+            n_layers=2,
+            vocab_size=16,
+            max_seq_len=16,
+            n_streams=4,
+        ).to(device)
+
+        base = torch.arange(16, device=device).repeat(8, 1)
+        train_data = base[:6]
+        test_data = base[6:]
+
+        loss_before = evaluate(model, test_data, batch_size=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "ckpt.pt"
+            train(model, train_data, test_data, batch_size=2, lr=3e-3, epochs=5, save_path=ckpt_path, compile=True)
+            self.assertTrue(ckpt_path.exists())
+            rebuilt, _ = load_checkpoint(ckpt_path, device)
+            self.assertEqual(rebuilt.config, model.config)
+
+        loss_after = evaluate(model, test_data, batch_size=2)
+        self.assertLess(loss_after, loss_before)
+
+        gates = measure_stream_gates(model, test_data, batch_size=2)
+        self.assertEqual(gates.shape, (4,))
+        self.assertTrue(((gates > 0) & (gates < 1)).all())
+
+
+if __name__ == "__main__":
+    unittest.main()

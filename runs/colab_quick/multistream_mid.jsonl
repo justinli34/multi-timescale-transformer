@@ -1,0 +1,12 @@
+{"step": 25, "tokens_seen": 1638400, "wall_time_s": 120.867, "train_loss": 7.705333, "lr": 0.0005, "tok_per_sec": 13555.4}
+{"step": 50, "tokens_seen": 3276800, "wall_time_s": 137.913, "train_loss": 6.275038, "lr": 0.0005934288156497378, "tok_per_sec": 96113.8}
+{"step": 75, "tokens_seen": 4915200, "wall_time_s": 154.96, "train_loss": 5.900086, "lr": 0.0005653817916981258, "tok_per_sec": 96116.8}
+{"step": 100, "tokens_seen": 6553600, "wall_time_s": 172.004, "train_loss": 5.633847, "lr": 0.0005175577600239292, "tok_per_sec": 96125.8, "val_loss": 4.826897, "val_ppl": 124.8231, "stream_gates_mean": [0.78333, 0.6627, 0.92537, 0.90918], "stream_gates_per_layer": [[0.71085, 0.22939, 0.91702, 0.79411], [0.7094, 0.9016, 0.92013, 0.97855], [0.92975, 0.85711, 0.93897, 0.95487]]}
+{"step": 125, "tokens_seen": 8192000, "wall_time_s": 210.604, "train_loss": 5.508264, "lr": 0.0004539749424144931, "tok_per_sec": 96107.6}
+{"step": 150, "tokens_seen": 9830400, "wall_time_s": 227.647, "train_loss": 5.173303, "lr": 0.0003799756292220729, "tok_per_sec": 96131.7}
+{"step": 175, "tokens_seen": 11468800, "wall_time_s": 245.461, "train_loss": 5.005589, "lr": 0.0003017773149177336, "tok_per_sec": 91977.4}
+{"step": 200, "tokens_seen": 13107200, "wall_time_s": 262.505, "train_loss": 4.920688, "lr": 0.000225950298141539, "tok_per_sec": 96127.7, "val_loss": 4.289182, "val_ppl": 72.9068, "stream_gates_mean": [0.73015, 0.55411, 0.87857, 0.88411], "stream_gates_per_layer": [[0.66576, 0.15261, 0.84909, 0.71767], [0.66665, 0.66905, 0.87117, 0.96735], [0.85802, 0.84067, 0.91546, 0.96731]]}
+{"step": 225, "tokens_seen": 14745600, "wall_time_s": 283.196, "train_loss": 4.918586, "lr": 0.00015886563880234818, "tok_per_sec": 96118.9}
+{"step": 250, "tokens_seen": 16384000, "wall_time_s": 300.242, "train_loss": 4.843047, "lr": 0.00010615985541013876, "tok_per_sec": 96118.4}
+{"step": 275, "tokens_seen": 18022400, "wall_time_s": 317.288, "train_loss": 4.81229, "lr": 7.226133929311238e-05, "tok_per_sec": 96117.8}
+{"step": 300, "tokens_seen": 19660800, "wall_time_s": 334.336, "train_loss": 4.913359, "lr": 6.0018276838984205e-05, "tok_per_sec": 96104.5, "val_loss": 4.119313, "val_ppl": 61.517, "stream_gates_mean": [0.72181, 0.53238, 0.8797, 0.8778], "stream_gates_per_layer": [[0.65692, 0.15128, 0.84309, 0.70293], [0.66831, 0.6076, 0.88067, 0.96412], [0.8402, 0.83826, 0.91535, 0.96633]]}

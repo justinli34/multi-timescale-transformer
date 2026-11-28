@@ -1,0 +1,303 @@
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import torch
+
+from multi_timescale_transformer.data import PRESETS, TokenDataset, get_tokenizer, pad_vocab_size, prepare_data
+from multi_timescale_transformer.hub import pull_data_dir, pull_run_checkpoint, push_data_dir
+from multi_timescale_transformer.train import (
+    evaluate_dataset,
+    generate,
+    load_checkpoint,
+    measure_dataset_gates,
+    pretrain,
+)
+from multi_timescale_transformer.transformer import MultiStreamTransformer
+
+
+def parse_recurrent_layers(spec: str, n_layers: int) -> tuple[int, ...]:
+    """Parse 'all', 'mid', 'none', or comma-separated layer indices (e.g. '4,5,6,7')."""
+    s = spec.strip().lower()
+    if s == "all":
+        return tuple(range(n_layers))
+    if s == "none":
+        return ()
+    if s == "mid":
+        start = n_layers // 3
+        end = max(start + 1, (2 * n_layers) // 3)
+        return tuple(range(start, end))
+    return tuple(int(part.strip()) for part in s.split(",") if part.strip())
+
+
+def _resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def prepare_data_main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Stream & tokenize pretraining data into uint16 .bin shards.")
+    parser.add_argument("--out-dir", type=Path, default=Path("data"))
+    parser.add_argument("--preset", choices=sorted(PRESETS), default="mix")
+    parser.add_argument("--train-tokens", type=int, default=3_000_000_000)
+    parser.add_argument("--val-tokens", type=int, default=5_000_000)
+    parser.add_argument("--tokenizer", default="gpt2")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--hf-repo", default=None, help="Optional HF dataset repo (e.g. user/mst-data) to push shard.")
+    parser.add_argument("--hf-subdir", default="", help="Optional subdirectory inside the HF dataset repo.")
+    parser.add_argument("--public", action="store_true", help="Create HF repo as public (private by default).")
+    args = parser.parse_args(argv)
+
+    prepare_data(
+        args.out_dir,
+        preset=args.preset,
+        train_tokens=args.train_tokens,
+        val_tokens=args.val_tokens,
+        tokenizer_name=args.tokenizer,
+        seed=args.seed,
+    )
+    if args.hf_repo is not None:
+        push_data_dir(args.out_dir, args.hf_repo, subdir=args.hf_subdir, private=not args.public)
+    # HF streaming datasets can leave background httpx/fsspec threads open at interpreter teardown
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+def train_main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Pretrain a MultiStreamTransformer with periodic checkpointing.")
+    # Data & checkpointing
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--hf-data-repo", default=None, help="Pull train.bin/val.bin from HF dataset repo if missing.")
+    parser.add_argument("--hf-data-subdir", default="", help="Subdirectory inside --hf-data-repo.")
+    parser.add_argument("--checkpoint-dir", type=Path, default=Path("checkpoints/run"))
+    parser.add_argument(
+        "--hf-repo", default=None, help="HF model repo (e.g. user/mst-runs) to sync checkpoints & logs."
+    )
+    parser.add_argument(
+        "--run-name", default=None, help="Subfolder inside --hf-repo (defaults to checkpoint-dir name)."
+    )
+    parser.add_argument("--public", action="store_true", help="Create --hf-repo as public (private by default).")
+    parser.add_argument("--resume", type=Path, default=None, help="Local checkpoint path to resume training from.")
+    parser.add_argument(
+        "--resume-hf", action="store_true", help="Pull latest.pt & metrics.jsonl from --hf-repo if present."
+    )
+    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--keep-step-checkpoints", action="store_true")
+    parser.add_argument(
+        "--log-every", type=int, default=25, help="Append train metrics to metrics.jsonl every N steps."
+    )
+    parser.add_argument("--eval-every", type=int, default=250)
+    parser.add_argument("--eval-batches", type=int, default=50)
+
+    # Model architecture (~59M params default with tied gpt2 embeddings: d_model=512, n_layers=10)
+    parser.add_argument("--d-model", type=int, default=512)
+    parser.add_argument("--n-heads", type=int, default=8)
+    parser.add_argument("--d-ff", type=int, default=1408)
+    parser.add_argument("--n-layers", type=int, default=10)
+    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--n-streams", type=int, default=4)
+    parser.add_argument(
+        "--recurrent-layers",
+        default="all",
+        help="Which layers have temporal gating: 'all', 'mid', 'none', or comma-separated indices (e.g. '3,4,5,6').",
+    )
+    parser.add_argument("--sinkhorn-iters", type=int, default=15)
+    parser.add_argument("--no-tie-embeddings", action="store_true")
+    parser.add_argument("--grad-checkpointing", action="store_true")
+
+    # Optimization
+    parser.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    parser.add_argument("--steps", type=int, default=10_000)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument(
+        "--muon-lr", type=float, default=None, help="Override Muon LR (defaults to --lr via match_rms_adamw)."
+    )
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1)
+    parser.add_argument("--warmup-steps", type=int, default=200)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    device = _resolve_device(args.device)
+
+    data_dir = args.data_dir
+    if args.hf_data_repo is not None and not (data_dir / "train.bin").exists():
+        data_dir = pull_data_dir(args.hf_data_repo, data_dir, subdir=args.hf_data_subdir)
+
+    resume_path = args.resume
+    run_name = args.run_name or args.checkpoint_dir.name
+    if resume_path is None and args.resume_hf and args.hf_repo is not None:
+        resume_path = pull_run_checkpoint(args.hf_repo, run_name, args.checkpoint_dir, filename="latest.pt")
+
+    meta_path = data_dir / "meta.json"
+    raw_vocab_size = (
+        json.loads(meta_path.read_text())["vocab_size"] if meta_path.exists() else get_tokenizer("gpt2").n_vocab
+    )
+    # Pad vocab to a multiple of 64 (e.g. 50257 -> 50304) for Tensor Core-aligned output GEMMs
+    vocab_size = pad_vocab_size(raw_vocab_size)
+
+    with (
+        TokenDataset(data_dir / "train.bin") as train_dataset,
+        TokenDataset(data_dir / "val.bin") as val_dataset,
+    ):
+        if resume_path is not None:
+            model, _ = load_checkpoint(resume_path, device, gradient_checkpointing=args.grad_checkpointing)
+        else:
+            recurrent_layers = parse_recurrent_layers(args.recurrent_layers, args.n_layers)
+            model = MultiStreamTransformer(
+                d_model=args.d_model,
+                n_heads=args.n_heads,
+                d_ff=args.d_ff,
+                n_layers=args.n_layers,
+                vocab_size=vocab_size,
+                max_seq_len=args.seq_len,
+                n_streams=args.n_streams,
+                recurrent_layers=recurrent_layers,
+                sinkhorn_iters=args.sinkhorn_iters,
+                tie_embeddings=not args.no_tie_embeddings,
+                gradient_checkpointing=args.grad_checkpointing,
+            ).to(device)
+
+        pretrain(
+            model,
+            train_dataset,
+            val_dataset,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            grad_accum_steps=args.grad_accum,
+            total_steps=args.steps,
+            optimizer=args.optimizer,
+            lr=args.lr,
+            muon_lr=args.muon_lr,
+            min_lr_ratio=args.min_lr_ratio,
+            warmup_steps=args.warmup_steps,
+            weight_decay=args.weight_decay,
+            grad_clip=args.grad_clip,
+            log_every=args.log_every,
+            eval_every=args.eval_every,
+            eval_batches=args.eval_batches,
+            save_every=args.save_every,
+            keep_step_checkpoints=args.keep_step_checkpoints,
+            checkpoint_dir=args.checkpoint_dir,
+            resume_from=resume_path,
+            hf_repo=args.hf_repo,
+            run_name=run_name,
+            hf_private=not args.public,
+            use_amp=not args.no_amp,
+            compile=not args.no_compile,
+            seed=args.seed,
+        )
+
+
+def test_main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Evaluate a checkpoint on validation data, inspect stream gate dynamics, and sample text."
+    )
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--hf-repo", default=None, help="Pull checkpoint from HF model repo instead of local file.")
+    parser.add_argument("--run-name", default=None, help="Subfolder inside --hf-repo.")
+    parser.add_argument("--hf-file", default="best.pt", help="Checkpoint filename inside --hf-repo/<run-name>/.")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--seq-len", type=int, default=None, help="Defaults to model's max_seq_len.")
+    parser.add_argument("--max-batches", type=int, default=100)
+    parser.add_argument("--prompt", type=str, default=None, help="Optional prompt to sample completion from.")
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--tokenizer", default="gpt2")
+    parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--device", default="auto")
+    args = parser.parse_args(argv)
+
+    device = _resolve_device(args.device)
+    ckpt_path = args.checkpoint
+    if ckpt_path is None:
+        assert args.hf_repo is not None and args.run_name is not None, (
+            "Provide either --checkpoint <path> or both --hf-repo and --run-name."
+        )
+        pulled = pull_run_checkpoint(
+            args.hf_repo,
+            args.run_name,
+            Path("checkpoints") / args.run_name,
+            filename=args.hf_file,
+            include_metrics=False,
+        )
+        assert pulled is not None, f"Checkpoint {args.run_name}/{args.hf_file} not found in {args.hf_repo}"
+        ckpt_path = pulled
+
+    model, ckpt = load_checkpoint(ckpt_path, device)
+    seq_len = args.seq_len or model.max_seq_len
+    n_params = sum(p.numel() for p in model.parameters())
+
+    print(
+        f"Loaded {ckpt_path} (step {ckpt.get('step', '?')}, {n_params / 1e6:.2f}M params, "
+        f"streams={model.n_streams}, recurrent_layers={model.config['recurrent_layers']})",
+        flush=True,
+    )
+
+    val_path = args.data_dir / "val.bin"
+    if val_path.exists():
+        with TokenDataset(val_path) as val_dataset:
+            val_loss = evaluate_dataset(
+                model,
+                val_dataset,
+                args.batch_size,
+                seq_len,
+                max_batches=args.max_batches,
+                use_amp=not args.no_amp,
+            )
+            ppl = math.exp(min(val_loss, 20.0))
+            print(f"val loss: {val_loss:.4f} | perplexity: {ppl:.2f}", flush=True)
+
+            gate_mean, gate_std = measure_dataset_gates(
+                model,
+                val_dataset,
+                args.batch_size,
+                seq_len,
+                max_batches=min(args.max_batches, 20),
+                use_amp=not args.no_amp,
+            )
+            if gate_mean.numel() > 0:
+                print("Per-layer update gates (mean +/- std per stream):", flush=True)
+                for layer_idx, (m_row, s_row) in zip(
+                    model.config["recurrent_layers"],
+                    zip(gate_mean, gate_std, strict=True),
+                    strict=True,
+                ):
+                    entries = ", ".join(
+                        f"{m:.3f}+/-{s:.3f}" for m, s in zip(m_row.tolist(), s_row.tolist(), strict=True)
+                    )
+                    print(f"  layer {layer_idx:2d}: [{entries}]", flush=True)
+                overall = ", ".join(f"{v:.3f}" for v in gate_mean.mean(dim=0).tolist())
+                print(f"  overall : [{overall}]", flush=True)
+    elif args.prompt is None:
+        raise FileNotFoundError(f"Validation shard not found at {val_path} (pass --data-dir or --prompt)")
+
+    if args.prompt is not None:
+        enc = get_tokenizer(args.tokenizer)
+        prompt_ids = enc.encode_ordinary(args.prompt)
+        tokens = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        out = generate(
+            model,
+            tokens,
+            args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            valid_vocab_size=enc.n_vocab,
+            use_amp=not args.no_amp,
+        )
+        print("\n--- Sample ---")
+        print(enc.decode(out[0].tolist()), flush=True)
