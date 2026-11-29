@@ -32,6 +32,8 @@ def compile_model(model: MultiStreamTransformer) -> nn.Module:
     if device.type == "cuda" and importlib.util.find_spec("triton") is None:
         print("torch.compile skipped on CUDA (triton is not installed); running eager mode.", flush=True)
         return model
+    # Heterogeneous layers (recurrent/non-recurrent x SWA/full x train/eval) can exceed Dynamo's default 8-entry limit
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
     for layer in model.layers:
         layer.compile()
     model.readout.compile()

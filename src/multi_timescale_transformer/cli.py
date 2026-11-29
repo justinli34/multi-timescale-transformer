@@ -167,6 +167,42 @@ def train_main(argv: list[str] | None = None) -> None:
         help="Which layers have temporal gating: 'mid' (middle half, default), 'all', 'none', or comma-separated indices.",
     )
     parser.add_argument("--sinkhorn-iters", type=int, default=15)
+    parser.add_argument("--rope-base", type=float, default=10000.0)
+    parser.add_argument(
+        "--gate-mode",
+        choices=("scalar", "channel"),
+        default="scalar",
+        help="Temporal gate granularity: 'scalar' (1 gate/stream, v1) or 'channel' (per-channel low-rank, v2).",
+    )
+    parser.add_argument("--gate-rank", type=int, default=64, help="Bottleneck rank for --gate-mode channel.")
+    parser.add_argument(
+        "--learned-init-state",
+        action="store_true",
+        help="Use learned per-stream initial state s_init at sequence starts and EOT resets.",
+    )
+    parser.add_argument(
+        "--reset-on-eot",
+        action="store_true",
+        help="Reset temporal recurrent state after every <|endoftext|> document boundary token.",
+    )
+    parser.add_argument(
+        "--readout-mode",
+        choices=("softmax", "linear"),
+        default="softmax",
+        help="Stream readout collapse: 'softmax' (v1) or 'linear' (unconstrained sigmoid weights, v2).",
+    )
+    parser.add_argument(
+        "--swa-window",
+        type=int,
+        default=None,
+        help="Optional causal sliding-window attention size (e.g. 512). None uses full causal attention.",
+    )
+    parser.add_argument(
+        "--swa-full-every",
+        type=int,
+        default=0,
+        help="When --swa-window is set, use full causal attention every K-th layer (e.g. 4 for 3:1 SWA:Full).",
+    )
     parser.add_argument("--no-tie-embeddings", action="store_true")
     parser.add_argument("--grad-checkpointing", action="store_true")
 
@@ -223,11 +259,13 @@ def train_main(argv: list[str] | None = None) -> None:
                 resume_path = local_latest if local_latest.exists() else None
 
         meta_path = data_dir / "meta.json"
-        raw_vocab_size = (
-            json.loads(meta_path.read_text())["vocab_size"] if meta_path.exists() else get_tokenizer("gpt2").n_vocab
-        )
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        tok_name = str(meta.get("tokenizer", "gpt2"))
+        tok = get_tokenizer(tok_name)
+        raw_vocab_size = int(meta.get("vocab_size", tok.n_vocab))
         # Pad vocab to a multiple of 64 (e.g. 50257 -> 50304) for Tensor Core-aligned output GEMMs
         vocab_size = pad_vocab_size(raw_vocab_size)
+        eot_token_id = tok.eot_token if args.reset_on_eot else None
 
         with (
             TokenDataset(data_dir / "train.bin") as train_dataset,
@@ -247,8 +285,16 @@ def train_main(argv: list[str] | None = None) -> None:
                     n_streams=args.n_streams,
                     recurrent_layers=recurrent_layers,
                     sinkhorn_iters=args.sinkhorn_iters,
+                    rope_base=args.rope_base,
                     tie_embeddings=not args.no_tie_embeddings,
                     gradient_checkpointing=args.grad_checkpointing,
+                    gate_mode=args.gate_mode,
+                    gate_rank=args.gate_rank,
+                    learned_init_state=args.learned_init_state,
+                    eot_token_id=eot_token_id,
+                    readout_mode=args.readout_mode,
+                    swa_window=args.swa_window,
+                    swa_full_every=args.swa_full_every,
                 ).to(device)
 
             pretrain(

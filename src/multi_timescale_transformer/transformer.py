@@ -1,9 +1,19 @@
-from typing import Any, Literal, TypedDict, cast, overload
+from typing import Any, Literal, NotRequired, TypedDict, cast, overload
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+
+from multi_timescale_transformer.kernels import (
+    HAS_TRITON,
+    diagonal_scan,
+    mhc_mix_add_fused,
+    sinkhorn_knopp_fused,
+)
+
+GateMode = Literal["scalar", "channel"]
+ReadoutMode = Literal["softmax", "linear"]
 
 
 class ModelConfig(TypedDict):
@@ -18,6 +28,13 @@ class ModelConfig(TypedDict):
     sinkhorn_iters: int
     rope_base: float
     tie_embeddings: bool
+    gate_mode: NotRequired[GateMode]
+    gate_rank: NotRequired[int]
+    learned_init_state: NotRequired[bool]
+    eot_token_id: NotRequired[int | None]
+    readout_mode: NotRequired[ReadoutMode]
+    swa_window: NotRequired[int | None]
+    swa_full_every: NotRequired[int]
 
 
 def precompute_rope(max_seq_len: int, d_k: int, base: float = 10000.0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -39,132 +56,16 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 def sinkhorn_knopp(logits: torch.Tensor, n_iters: int = 15) -> torch.Tensor:
     """Project (..., n, n) logits onto doubly stochastic matrices (rows and cols sum to 1)."""
-    if logits.size(-1) == 1:
-        # Preserve autograd connectivity (zero grad) so DDP does not flag alpha_mix/b_mix as unused
-        return logits * 0.0 + 1.0
-    M = (logits.float() - logits.float().amax(dim=-1, keepdim=True)).exp().clamp_min(1e-12)
-    for _ in range(n_iters):
-        M = M / M.sum(dim=-1, keepdim=True)
-        M = M / M.sum(dim=-2, keepdim=True)
-    return M.to(logits.dtype)
-
-
-def _hillis_steele_scan(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Small-length Hillis-Steele doubling scan for h_t = a_t * h_{t-1} + b_t across dim=1."""
-    seq_len = b.size(1)
-    a_f = a.float()
-    b_f = b.float()
-    stride = 1
-    while stride < seq_len:
-        new_b = b_f[:, stride:] + a_f[:, stride:] * b_f[:, :-stride]
-        new_a = a_f[:, stride:] * a_f[:, :-stride]
-        b_f = torch.cat((b_f[:, :stride], new_b), dim=1)
-        a_f = torch.cat((a_f[:, :stride], new_a), dim=1)
-        stride *= 2
-    return b_f.to(b.dtype)
-
-
-def _segsum_decay(a_chunk: torch.Tensor) -> torch.Tensor:
-    """Build lower-triangular intra-chunk decay matrix L_ij = prod_{k=j+1}^{i} a_k (Mamba-2 segsum).
-
-    Avoids log subtraction so exact zeros (a_k = 0 -> log = -inf) never produce NaN.
-    Input shape: (..., C) -> Output shape: (..., C, C).
-    """
-    C = a_chunk.size(-1)
-    log_a = torch.log(a_chunk.float())
-    x = log_a.unsqueeze(-1).expand(*log_a.shape, C)
-    strict_lower = torch.tril(torch.ones(C, C, dtype=torch.bool, device=a_chunk.device), diagonal=-1)
-    x = x.masked_fill(~strict_lower, 0.0)
-    seg = torch.cumsum(x, dim=-2)
-    lower = torch.tril(torch.ones(C, C, dtype=torch.bool, device=a_chunk.device), diagonal=0)
-    return seg.masked_fill(~lower, float("-inf")).exp()
-
-
-def _chunked_scan_forward(a: torch.Tensor, b: torch.Tensor, chunk_size: int = 64) -> torch.Tensor:
-    """Solve h_t = a_t * h_{t-1} + b_t via chunked Tensor-Core matmuls + tiny inter-chunk scan.
-
-    Args:
-        a: Decay factors of shape (batch_size, seq_len, n_streams, 1) with a_t in [0, 1].
-        b: Inputs of shape (batch_size, seq_len, n_streams, d_model).
-    """
-    batch_size, seq_len, n_streams, d_model = b.shape
-    if seq_len == 1:
-        return b
-
-    if seq_len <= chunk_size:
-        a_t = a.squeeze(-1).transpose(1, 2)  # (B, N, T)
-        b_t = b.transpose(1, 2)  # (B, N, T, D)
-        L = _segsum_decay(a_t)  # (B, N, T, T)
-        return torch.matmul(L.to(b.dtype), b_t).transpose(1, 2).contiguous()
-
-    # Pad seq_len up to a multiple of chunk_size
-    pad = (chunk_size - seq_len % chunk_size) % chunk_size
-    if pad > 0:
-        a_pad = torch.cat((a, torch.ones((batch_size, pad, n_streams, 1), dtype=a.dtype, device=a.device)), dim=1)
-        b_pad = torch.cat(
-            (b, torch.zeros((batch_size, pad, n_streams, d_model), dtype=b.dtype, device=b.device)), dim=1
-        )
-    else:
-        a_pad, b_pad = a, b
-
-    n_chunks = a_pad.size(1) // chunk_size
-    a_chunk = a_pad.view(batch_size, n_chunks, chunk_size, n_streams).permute(0, 1, 3, 2)  # (B, K, N, C)
-    b_chunk = b_pad.view(batch_size, n_chunks, chunk_size, n_streams, d_model).permute(0, 1, 3, 2, 4)  # (B, K, N, C, D)
-
-    # 1. Intra-chunk scan via a single Tensor-Core matmul per chunk
-    L = _segsum_decay(a_chunk)  # (B, K, N, C, C)
-    h_intra = torch.matmul(L.to(b.dtype), b_chunk)  # (B, K, N, C, D)
-
-    # 2. Tiny inter-chunk scan across K = T / C chunk boundaries
-    chunk_a = a_chunk.float().prod(dim=-1, keepdim=True)  # (B, K, N, 1)
-    chunk_h = h_intra[..., -1, :]  # (B, K, N, D)
-    chunk_states = _hillis_steele_scan(chunk_a, chunk_h)
-    prev_chunk_h = torch.cat((torch.zeros_like(chunk_states[:, :1]), chunk_states[:, :-1]), dim=1)
-
-    # 3. Combine intra-chunk states with decayed carry from previous chunk
-    prefix_decay = L[..., :, 0] * a_chunk.float()[..., :1]  # (B, K, N, C): prod_{k=0}^{i} a_k
-    h_chunk = h_intra + prefix_decay.unsqueeze(-1).to(b.dtype) * prev_chunk_h.unsqueeze(-2)
-
-    h = h_chunk.permute(0, 1, 3, 2, 4).reshape(batch_size, n_chunks * chunk_size, n_streams, d_model)
-    return h[:, :seq_len] if pad > 0 else h
-
-
-class _ParallelScanFn(torch.autograd.Function):
-    """Custom autograd for h_t = a_t * h_{t-1} + b_t.
-
-    Saves only (a, h) instead of O(log T) intermediate scan tensors (~10x less VRAM),
-    and computes exact gradients via the same chunked scan in reverse time.
-    """
-
-    @staticmethod
-    def forward(ctx: Any, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        h = _chunked_scan_forward(a, b)
-        ctx.save_for_backward(a, h)
-        return h
-
-    @staticmethod
-    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        (grad_h,) = grad_outputs
-        a, h = ctx.saved_tensors
-        # Reverse-time adjoint recurrence: delta_t = grad_h_t + a_{t+1} * delta_{t+1}
-        a_next = torch.cat((a[:, 1:], torch.zeros_like(a[:, :1])), dim=1)
-        delta = _chunked_scan_forward(a_next.flip(1), grad_h.flip(1)).flip(1)
-
-        h_prev = torch.cat((torch.zeros_like(h[:, :1]), h[:, :-1]), dim=1)
-        grad_a = (delta.float() * h_prev.float()).sum(dim=-1, keepdim=True).to(a.dtype)
-        return grad_a, delta.to(grad_h.dtype)
+    return sinkhorn_knopp_fused(logits, n_iters=n_iters)
 
 
 def parallel_scan(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Solve h_t = a_t * h_{t-1} + b_t across seq_len (dim=1) using chunked Tensor-Core scan.
+    """Solve h_t = a_t * h_{t-1} + b_t across seq_len (dim=1).
 
-    Args:
-        a: Decay factors of shape (batch_size, seq_len, n_streams, 1) with a_t in [0, 1].
-        b: Inputs of shape (batch_size, seq_len, n_streams, d_model).
-    Returns:
-        Recurrent states h of shape (batch_size, seq_len, n_streams, d_model).
+    Supports both scalar decay a: (B, T, N, 1) and full per-channel decay a: (B, T, N, D).
+    Dispatches to a single-pass fused Triton associative scan on CUDA when Triton is available.
     """
-    return cast(torch.Tensor, _ParallelScanFn.apply(a, b))
+    return diagonal_scan(a, b)
 
 
 class _ChunkedCrossEntropyFn(torch.autograd.Function):
@@ -258,18 +159,63 @@ class RMSNorm(nn.Module):
         return F.rms_norm(X, (self.gamma.size(0),), self.gamma, self.eps)
 
 
+def _sliding_window_bool_mask(seq_len: int, window: int, device: torch.device) -> torch.Tensor:
+    """Causal sliding-window boolean mask of shape (seq_len, seq_len): True where 0 <= q - k < window."""
+    idx = torch.arange(seq_len, device=device)
+    diff = idx[:, None] - idx[None, :]
+    return (diff >= 0) & (diff < window)
+
+
+_COMPILED_FLEX_ATTENTION: Any = None
+
+
+def _run_flex_attention(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, block_mask: Any) -> torch.Tensor:
+    """Invoke FlexAttention compiled so it always uses the fused Triton FlashAttention kernel."""
+    from torch.nn.attention.flex_attention import flex_attention
+
+    if torch.compiler.is_compiling():
+        return flex_attention(Q, K, V, block_mask=block_mask)
+    global _COMPILED_FLEX_ATTENTION
+    if _COMPILED_FLEX_ATTENTION is None:
+        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention)
+    return cast(torch.Tensor, _COMPILED_FLEX_ATTENTION(Q, K, V, block_mask=block_mask))
+
+
+def _build_swa_block_mask(seq_len: int, window: int, device: torch.device) -> Any:
+    """Build a FlexAttention BlockMask for causal sliding-window attention."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    def swa_mask(_b: Any, _h: Any, q_idx: Any, kv_idx: Any) -> Any:
+        return (q_idx >= kv_idx) & ((q_idx - kv_idx) < window)
+
+    return create_block_mask(swa_mask, B=None, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=str(device))
+
+
 class AttentionBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, residual_std_scale: float = 1.0):
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        residual_std_scale: float = 1.0,
+        swa_window: int | None = None,
+    ):
         super().__init__()
         assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
         self.d_k = d_model // n_heads
         self.n_heads = n_heads
+        self.swa_window = swa_window
         self.W_QKV = nn.Parameter(torch.empty(d_model, d_model * 3))
         self.W_O = nn.Parameter(torch.empty(d_model, d_model))
         nn.init.normal_(self.W_QKV, mean=0.0, std=d_model**-0.5)
         nn.init.normal_(self.W_O, mean=0.0, std=(d_model**-0.5) * residual_std_scale)
 
-    def forward(self, X: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        X: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        swa_block_mask: Any = None,
+    ) -> torch.Tensor:
         """(batch_size, seq_len, d_model) -> (batch_size, seq_len, d_model)"""
         batch_size, seq_len, d = X.shape
         Q, K, V = torch.split(X @ self.W_QKV, d, dim=-1)
@@ -278,8 +224,14 @@ class AttentionBlock(nn.Module):
         Q, K, V = (t.view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2) for t in (Q, K, V))
         Q, K = apply_rope(Q, cos, sin), apply_rope(K, cos, sin)
 
-        # Dispatches to FlashAttention / cuDNN SDPA automatically on GPU
-        out = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+        if self.swa_window is None or seq_len <= self.swa_window:
+            # Dispatches to FlashAttention / cuDNN SDPA automatically on GPU
+            out = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+        elif swa_block_mask is not None:
+            out = _run_flex_attention(Q, K, V, swa_block_mask)
+        else:
+            attn_mask = _sliding_window_bool_mask(seq_len, self.swa_window, X.device)
+            out = F.scaled_dot_product_attention(Q, K, V, attn_mask=attn_mask)
         return out.transpose(1, 2).reshape(batch_size, seq_len, d) @ self.W_O
 
 
@@ -346,38 +298,101 @@ class TemporalGate(nn.Module):
 
         S_{t,i} = (1 - g_{t,i}) * S_{t-1,i} + g_{t,i} * X_{t,i}
 
-    Each stream learns its own input-dependent scalar update rate g_{t,i} in (0, 1):
-    - g -> 0: slow persistent workspace carrying state across many tokens
-    - g -> 1: fast local processing track flushing state each token
+    Supports two gate parameterizations:
+    - 'scalar'  (v1): one scalar gate g_{t,i} in (0, 1) per stream.
+    - 'channel' (v2): full per-channel gate g_{t,i,c} in (0, 1) via a low-rank per-stream
+      bottleneck (d_model -> gate_rank -> d_model), allowing channels within the same stream
+      to hold distinct timescales.
+
+    Optional `learned_init_state` replaces the cold-start boundary S_0 = X_0 with
+    S_t = (1 - g_t) * s_init + g_t * X_t at sequence starts and EOT document resets.
     """
 
-    def __init__(self, d_model: int, n_streams: int):
+    def __init__(
+        self,
+        d_model: int,
+        n_streams: int,
+        *,
+        gate_mode: GateMode = "scalar",
+        gate_rank: int = 64,
+        learned_init_state: bool = False,
+    ):
         super().__init__()
-        self.W_gate = nn.Parameter(torch.empty(n_streams, d_model))
-        nn.init.normal_(self.W_gate, mean=0.0, std=d_model**-0.5)
+        self.d_model = d_model
+        self.n_streams = n_streams
+        self.gate_mode: GateMode = gate_mode
+        self.gate_rank = gate_rank
 
-        # Mild bias spread across streams breaks early symmetry while keeping all gates free to move
-        init_bias = torch.linspace(-1.0, 2.0, n_streams) if n_streams > 1 else torch.tensor([2.0])
-        self.b_gate = nn.Parameter(init_bias)
+        if gate_mode == "scalar":
+            self.W_gate = nn.Parameter(torch.empty(n_streams, d_model))
+            nn.init.normal_(self.W_gate, mean=0.0, std=d_model**-0.5)
+            init_bias = torch.linspace(-1.0, 2.0, n_streams) if n_streams > 1 else torch.tensor([2.0])
+            self.b_gate = nn.Parameter(init_bias)
+        elif gate_mode == "channel":
+            self.W_gate_down = nn.Parameter(torch.empty(n_streams, d_model, gate_rank))
+            self.W_gate_up = nn.Parameter(torch.empty(n_streams, gate_rank, d_model))
+            nn.init.normal_(self.W_gate_down, mean=0.0, std=d_model**-0.5)
+            nn.init.normal_(self.W_gate_up, mean=0.0, std=(gate_rank**-0.5) * 0.5)
+            # Spread biases across both streams (slow -> fast) and channels within each stream
+            stream_bias = (
+                torch.linspace(-1.5, 2.5, n_streams).unsqueeze(1)
+                if n_streams > 1
+                else torch.tensor([[1.0]])
+            )
+            channel_bias = torch.linspace(-1.0, 1.0, d_model).unsqueeze(0)
+            self.b_gate = nn.Parameter(stream_bias + channel_bias)
+        else:
+            raise ValueError(f"Unknown gate_mode {gate_mode!r}; expected 'scalar' or 'channel'")
 
-    def forward(self, X: torch.Tensor, prev_state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """(batch_size, seq_len, n_streams, d_model) -> (updated_streams, gates).
+        if learned_init_state:
+            self.s_init: nn.Parameter | None = nn.Parameter(torch.zeros(n_streams, d_model))
+        else:
+            self.s_init = None
 
-        gates has shape (batch_size, seq_len, n_streams) with values in (0, 1).
-        """
-        d = X.size(-1)
+    def _compute_gates(self, X: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len, n, d = X.shape
         X_norm = F.rms_norm(X, (d,))
-        gate_logits = (X_norm * self.W_gate).sum(dim=-1, keepdim=True) + self.b_gate.view(1, 1, -1, 1)
-        g = torch.sigmoid(gate_logits)  # (batch_size, seq_len, n_streams, 1)
+        if self.gate_mode == "scalar":
+            logits = (X_norm * self.W_gate).sum(dim=-1, keepdim=True) + self.b_gate.view(1, 1, n, 1)
+            return torch.sigmoid(logits)
 
+        # Low-rank per-stream projection via batched Tensor-Core matmuls: (N, B*T, D) -> (N, B*T, R) -> (N, B*T, D)
+        X_n = X_norm.permute(2, 0, 1, 3).reshape(n, batch_size * seq_len, d)
+        logits_n = torch.bmm(torch.bmm(X_n, self.W_gate_down), self.W_gate_up)
+        logits = logits_n.view(n, batch_size, seq_len, d).permute(1, 2, 0, 3) + self.b_gate.view(1, 1, n, d)
+        return torch.sigmoid(logits)
+
+    def forward(
+        self,
+        X: torch.Tensor,
+        prev_state: torch.Tensor | None = None,
+        reset_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(batch_size, seq_len, n_streams, d_model) -> (updated_streams, stream_gates_mean).
+
+        Returns `stream_gates_mean` of shape (batch_size, seq_len, n_streams) with values in (0, 1).
+        """
+        g = self._compute_gates(X)  # (B, T, N, 1) in scalar mode or (B, T, N, D) in channel mode
         a = 1.0 - g
         b = g * X
 
-        # Boundary condition at t = 0:
-        # - Start of sequence (prev_state is None): initialize S_0 = X_0 so S_t is always a convex combination.
-        # - Continuation (prev_state provided): blend prev_state into t = 0 identically to step-by-step recurrence.
+        if self.s_init is not None:
+            init_state = self.s_init.to(X.dtype).view(1, 1, self.n_streams, self.d_model)
+            reset_b = a * init_state + b
+        else:
+            reset_b = X
+
+        rm = reset_mask[:, :, None, None] if reset_mask is not None else None
+        if rm is not None:
+            a = torch.where(rm, torch.zeros_like(a), a)
+            b = torch.where(rm, reset_b, b)
+
         a0 = torch.zeros_like(a[:, :1])
-        b0 = X[:, :1] if prev_state is None else a[:, :1] * prev_state.unsqueeze(1) + b[:, :1]
+        if prev_state is None:
+            b0 = reset_b[:, :1]
+        else:
+            cont_b0 = (1.0 - g[:, :1]) * prev_state.unsqueeze(1) + g[:, :1] * X[:, :1]
+            b0 = torch.where(rm[:, :1], reset_b[:, :1], cont_b0) if rm is not None else cont_b0
 
         if X.size(1) > 1:
             a = torch.cat((a0, a[:, 1:]), dim=1)
@@ -386,22 +401,37 @@ class TemporalGate(nn.Module):
             a, b = a0, b0
 
         S = parallel_scan(a, b)
-        return S, g.squeeze(-1)
+        gates_summary = g.squeeze(-1) if self.gate_mode == "scalar" else g.mean(dim=-1)
+        return S, gates_summary
 
 
 class StreamReadout(nn.Module):
     """Dynamic N -> 1 collapse of parallel streams into a single vector before unembedding."""
 
-    def __init__(self, d_model: int, n_streams: int):
+    def __init__(self, d_model: int, n_streams: int, *, readout_mode: ReadoutMode = "softmax"):
         super().__init__()
-        self.W_read = nn.Parameter(torch.zeros(n_streams * d_model, n_streams))
-        self.b_read = nn.Parameter(torch.zeros(n_streams))
+        self.readout_mode: ReadoutMode = readout_mode
+        if readout_mode == "softmax":
+            self.W_read = nn.Parameter(torch.zeros(n_streams * d_model, n_streams))
+            self.b_read = nn.Parameter(torch.zeros(n_streams))
+        elif readout_mode == "linear":
+            in_dim = n_streams * d_model
+            self.W_read = nn.Parameter(torch.empty(in_dim, n_streams))
+            nn.init.normal_(self.W_read, mean=0.0, std=in_dim**-0.5)
+            self.alpha_read = nn.Parameter(torch.tensor(0.01))
+            init_bias = torch.logit(torch.tensor(1.0 / n_streams)).item() if n_streams > 1 else 4.0
+            self.b_read = nn.Parameter(torch.full((n_streams,), init_bias))
+        else:
+            raise ValueError(f"Unknown readout_mode {readout_mode!r}; expected 'softmax' or 'linear'")
 
     def forward(self, X: torch.Tensor) -> torch.Tensor:
         """(batch_size, seq_len, n_streams, d_model) -> (batch_size, seq_len, d_model)"""
         batch_size, seq_len, n, d = X.shape
         X_flat = F.rms_norm(X, (d,)).reshape(batch_size, seq_len, n * d)
-        weights = torch.softmax(X_flat @ self.W_read + self.b_read, dim=-1)
+        if self.readout_mode == "softmax":
+            weights = torch.softmax(X_flat @ self.W_read + self.b_read, dim=-1)
+        else:
+            weights = torch.sigmoid(self.alpha_read * (X_flat @ self.W_read) + self.b_read)
         return (X * weights.unsqueeze(-1)).sum(dim=-2)
 
 
@@ -415,36 +445,56 @@ class MultiStreamLayer(nn.Module):
         n_layers: int,
         use_temporal_gate: bool = True,
         sinkhorn_iters: int = 15,
+        *,
+        gate_mode: GateMode = "scalar",
+        gate_rank: int = 64,
+        learned_init_state: bool = False,
+        swa_window: int | None = None,
     ):
         super().__init__()
         residual_scale = (2 * n_layers) ** -0.5
-        self.attention = AttentionBlock(d_model, n_heads, residual_std_scale=residual_scale)
+        self.attention = AttentionBlock(d_model, n_heads, residual_std_scale=residual_scale, swa_window=swa_window)
         self.mlp = SwiGLUMLP(d_model, d_ff, residual_std_scale=residual_scale)
         self.norm1, self.norm2 = RMSNorm(d_model), RMSNorm(d_model)
         self.attn_hc = HyperConnection(d_model, n_streams, sinkhorn_iters=sinkhorn_iters)
         self.mlp_hc = HyperConnection(d_model, n_streams, sinkhorn_iters=sinkhorn_iters)
-        self.temporal_gate = TemporalGate(d_model, n_streams) if use_temporal_gate else None
+        self.temporal_gate = (
+            TemporalGate(
+                d_model,
+                n_streams,
+                gate_mode=gate_mode,
+                gate_rank=gate_rank,
+                learned_init_state=learned_init_state,
+            )
+            if use_temporal_gate
+            else None
+        )
 
     def forward(
-        self, X: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        X: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        reset_mask: torch.Tensor | None = None,
+        swa_block_mask: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """(batch_size, seq_len, n_streams, d_model) -> (streams, optional temporal gates)."""
         # 1. Shared Attention with mHC depth routing
         w_read, beta, M = self.attn_hc.route(X)
         u = (X * w_read.unsqueeze(-1)).sum(dim=-2)
-        y = self.attention(self.norm1(u), cos, sin)
-        X = M @ X + beta.unsqueeze(-1) * y.unsqueeze(-2)
+        y = self.attention(self.norm1(u), cos, sin, swa_block_mask=swa_block_mask)
+        X = mhc_mix_add_fused(X, M, beta, y)
 
         # 2. Shared SwiGLU MLP with mHC depth routing
         w_read, beta, M = self.mlp_hc.route(X)
         u = (X * w_read.unsqueeze(-1)).sum(dim=-2)
         y = self.mlp(self.norm2(u))
-        X = M @ X + beta.unsqueeze(-1) * y.unsqueeze(-2)
+        X = mhc_mix_add_fused(X, M, beta, y)
 
         # 3. Learned gated recurrence across time (parallel associative scan)
         gates: torch.Tensor | None = None
         if self.temporal_gate is not None:
-            X, gates = self.temporal_gate(X)
+            X, gates = self.temporal_gate(X, reset_mask=reset_mask)
         return X, gates
 
 
@@ -466,6 +516,14 @@ class MultiStreamTransformer(nn.Module):
         rope_base: float = 10000.0,
         tie_embeddings: bool = True,
         gradient_checkpointing: bool = False,
+        *,
+        gate_mode: GateMode = "scalar",
+        gate_rank: int = 64,
+        learned_init_state: bool = False,
+        eot_token_id: int | None = None,
+        readout_mode: ReadoutMode = "softmax",
+        swa_window: int | None = None,
+        swa_full_every: int = 0,
     ):
         super().__init__()
         if recurrent_layers is None:
@@ -487,11 +545,21 @@ class MultiStreamTransformer(nn.Module):
             "sinkhorn_iters": sinkhorn_iters,
             "rope_base": rope_base,
             "tie_embeddings": tie_embeddings,
+            "gate_mode": gate_mode,
+            "gate_rank": gate_rank,
+            "learned_init_state": learned_init_state,
+            "eot_token_id": eot_token_id,
+            "readout_mode": readout_mode,
+            "swa_window": swa_window,
+            "swa_full_every": swa_full_every,
         }
         self.n_streams = n_streams
         self.max_seq_len = max_seq_len
         self.tie_embeddings = tie_embeddings
         self.gradient_checkpointing = gradient_checkpointing
+        self.eot_token_id = eot_token_id
+        self.swa_window = swa_window
+        self._swa_block_mask_cache: dict[tuple[int, str], Any] = {}
 
         self.token_embeddings = nn.Embedding(vocab_size, d_model)
         nn.init.normal_(self.token_embeddings.weight, mean=0.0, std=d_model**-0.5)
@@ -510,16 +578,40 @@ class MultiStreamTransformer(nn.Module):
                 n_layers=n_layers,
                 use_temporal_gate=(i in recurrent_set),
                 sinkhorn_iters=sinkhorn_iters,
+                gate_mode=gate_mode,
+                gate_rank=gate_rank,
+                learned_init_state=learned_init_state,
+                swa_window=(
+                    None
+                    if (swa_window is None or (swa_full_every > 0 and (i + 1) % swa_full_every == 0))
+                    else swa_window
+                ),
             )
             for i in range(n_layers)
         )
-        self.readout = StreamReadout(d_model, n_streams)
+        self.readout = StreamReadout(d_model, n_streams, readout_mode=readout_mode)
         self.final_norm = RMSNorm(d_model)
         if tie_embeddings:
             self.W_unembed: nn.Parameter | None = None
         else:
             self.W_unembed = nn.Parameter(torch.empty(d_model, vocab_size))
             nn.init.normal_(self.W_unembed, mean=0.0, std=d_model**-0.5)
+
+    def _get_swa_block_mask(self, seq_len: int, device: torch.device) -> Any:
+        if (
+            self.swa_window is None
+            or seq_len <= self.swa_window
+            or not HAS_TRITON
+            or device.type != "cuda"
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        key = (seq_len, str(device))
+        mask = self._swa_block_mask_cache.get(key)
+        if mask is None:
+            mask = _build_swa_block_mask(seq_len, self.swa_window, device)
+            self._swa_block_mask_cache[key] = mask
+        return mask
 
     @overload
     def forward(
@@ -569,6 +661,17 @@ class MultiStreamTransformer(nn.Module):
         seq_len = tokens.size(1)
         assert seq_len <= self.max_seq_len, f"seq_len {seq_len} exceeds max_seq_len {self.max_seq_len}"
 
+        # Build causal document-boundary reset mask: reset at t=0 and right after any eot_token_id
+        reset_mask: torch.Tensor | None = None
+        if self.eot_token_id is not None and self.config["recurrent_layers"]:
+            first = torch.ones((tokens.size(0), 1), dtype=torch.bool, device=tokens.device)
+            if seq_len > 1:
+                reset_mask = torch.cat((first, tokens[:, :-1] == self.eot_token_id), dim=1)
+            else:
+                reset_mask = first
+
+        swa_block_mask = self._get_swa_block_mask(seq_len, tokens.device)
+
         # Symmetric token injection: copy token embedding identically into all N streams
         X = self.token_embeddings(tokens).unsqueeze(2).expand(-1, -1, self.n_streams, -1)
         cos = self.rope_cos[:, :, :seq_len, :].to(X.dtype)
@@ -579,10 +682,10 @@ class MultiStreamTransformer(nn.Module):
             if self.gradient_checkpointing and self.training:
                 X, gates = cast(
                     tuple[torch.Tensor, torch.Tensor | None],
-                    checkpoint(layer, X, cos, sin, use_reentrant=False),
+                    checkpoint(layer, X, cos, sin, reset_mask, swa_block_mask, use_reentrant=False),
                 )
             else:
-                X, gates = layer(X, cos, sin)
+                X, gates = layer(X, cos, sin, reset_mask=reset_mask, swa_block_mask=swa_block_mask)
             if return_gates and gates is not None:
                 layer_gates.append(gates)
 
@@ -616,12 +719,13 @@ class MultiStreamTransformer(nn.Module):
                     muon_ids.add(id(p))
                     muon_params.append(p)
 
+        nodecay_suffixes = (".b_mix", ".b_gate", ".s_init")
         adamw_decay: list[nn.Parameter] = []
         adamw_nodecay: list[nn.Parameter] = []
         for name, p in self.named_parameters():
             if not p.requires_grad or id(p) in muon_ids:
                 continue
-            if p.ndim >= 2 and not name.endswith(".b_mix"):
+            if p.ndim >= 2 and not name.endswith(nodecay_suffixes):
                 adamw_decay.append(p)
             else:
                 adamw_nodecay.append(p)

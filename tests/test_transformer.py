@@ -17,6 +17,7 @@ from multi_timescale_transformer import (
     pretrain,
 )
 from multi_timescale_transformer.data import DataSource, prepare_data
+from multi_timescale_transformer.kernels import mhc_mix_add_fused, mhc_mix_add_ref, sinkhorn_knopp_ref
 from multi_timescale_transformer.modal_runner import build_modal_config, render_modal_app
 from multi_timescale_transformer.train import _AsyncHubPusher
 from multi_timescale_transformer.transformer import (
@@ -368,6 +369,129 @@ class TestMultiStreamTransformer(unittest.TestCase):
             # Failed step 100 upload included best.pt, so step 200 automatically retries it
             self.assertIn("best.pt", calls[1][0])
             self.assertFalse((ckpt_dir / ".hf_stage").exists())
+
+    def test_v2_per_channel_eot_reset_and_step_equivalence(self) -> None:
+        torch.manual_seed(11)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gate = TemporalGate(d_model=32, n_streams=4, gate_mode="channel", gate_rank=8, learned_init_state=True).to(
+            device
+        )
+        with torch.no_grad():
+            assert gate.s_init is not None
+            gate.s_init.normal_(0.0, 0.2)
+
+        B, T = 2, 15
+        X = torch.randn(B, T, 4, 32, device=device, requires_grad=True)
+        reset_mask = torch.zeros((B, T), dtype=torch.bool, device=device)
+        reset_mask[:, 0] = True
+        reset_mask[0, 6] = True
+        reset_mask[1, 10] = True
+
+        S_par, g_par = gate(X, reset_mask=reset_mask)
+
+        # Verify exact step-by-step equivalence including EOT resets and learned s_init
+        state: torch.Tensor | None = None
+        S_steps, g_steps = [], []
+        for t in range(T):
+            s_t, g_t = gate(X[:, t : t + 1], prev_state=state, reset_mask=reset_mask[:, t : t + 1])
+            state = s_t[:, 0]
+            S_steps.append(s_t)
+            g_steps.append(g_t)
+        torch.testing.assert_close(S_par, torch.cat(S_steps, dim=1), atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(g_par, torch.cat(g_steps, dim=1), atol=1e-3, rtol=1e-3)
+
+        # Verify strict EOT isolation: mutating tokens before reset_mask[0, 6] must not affect S[0, 6:]
+        X_mut = X.detach().clone()
+        X_mut[0, :6] += 5.0
+        S_mut, _ = gate(X_mut, reset_mask=reset_mask)
+        torch.testing.assert_close(S_par[0, 6:].detach(), S_mut[0, 6:], atol=1e-3, rtol=1e-3)
+
+        # Verify gradients flow through all v2 gate parameters including s_init
+        S_par.sum().backward()
+        assert X.grad is not None
+        assert gate.W_gate_down.grad is not None and gate.W_gate_up.grad is not None
+        assert gate.b_gate.grad is not None and gate.s_init is not None and gate.s_init.grad is not None
+        self.assertGreater(gate.s_init.grad.abs().sum().item(), 0.0)
+
+    def test_v2_model_causality_param_groups_and_compile(self) -> None:
+        torch.manual_seed(12)
+        model = MultiStreamTransformer(
+            d_model=32,
+            n_heads=4,
+            d_ff=64,
+            n_layers=4,
+            vocab_size=32,
+            max_seq_len=16,
+            n_streams=4,
+            recurrent_layers=(1, 2),
+            gate_mode="channel",
+            gate_rank=8,
+            learned_init_state=True,
+            eot_token_id=31,
+            readout_mode="linear",
+            swa_window=4,
+            swa_full_every=2,
+        )
+
+        # Verify b_gate and s_init are excluded from weight decay
+        muon_p, decay_p, nodecay_p = model.parameter_groups()
+        decay_ids = {id(p) for p in decay_p}
+        nodecay_ids = {id(p) for p in nodecay_p}
+        self.assertGreater(len(muon_p), 0)
+        for name, p in model.named_parameters():
+            if name.endswith((".b_gate", ".s_init", ".b_mix")):
+                self.assertIn(id(p), nodecay_ids)
+                self.assertNotIn(id(p), decay_ids)
+            elif name.endswith(("temporal_gate.W_gate_down", "temporal_gate.W_gate_up")):
+                self.assertIn(id(p), decay_ids)
+
+        # Causality including EOT token inside sequence
+        model.eval()
+        tokens = torch.randint(0, 31, (2, 12))
+        tokens[0, 4] = 31
+        logits_orig = model(tokens)
+        tokens_mut = tokens.clone()
+        tokens_mut[:, 7:] = (tokens_mut[:, 7:] + 1) % 32
+        logits_mut = model(tokens_mut)
+        torch.testing.assert_close(logits_orig[:, :7], logits_mut[:, :7], atol=1e-5, rtol=1e-5)
+
+        # Full-graph compile check (zero graph breaks)
+        model.train()
+        compiled = torch.compile(model, backend="aot_eager", fullgraph=True)
+        targets = torch.randint(0, 32, (2, 12))
+        loss = compiled(tokens, targets)
+        loss.backward()
+        self.assertEqual(loss.ndim, 0)
+
+    def test_fused_mhc_kernels_match_reference(self) -> None:
+        torch.manual_seed(13)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        logits = torch.randn(2, 16, 4, 4, device=device, requires_grad=True)
+        logits_ref = logits.detach().clone().requires_grad_(True)
+        M_fused = sinkhorn_knopp(logits, n_iters=15)
+        M_ref = sinkhorn_knopp_ref(logits_ref, n_iters=15)
+        gM = torch.randn_like(M_fused)
+        M_fused.backward(gM)
+        M_ref.backward(gM)
+        torch.testing.assert_close(M_fused, M_ref, atol=1e-5, rtol=1e-5)
+        assert logits.grad is not None and logits_ref.grad is not None
+        torch.testing.assert_close(logits.grad, logits_ref.grad, atol=1e-5, rtol=1e-5)
+
+        X = torch.randn(2, 16, 4, 64, device=device, requires_grad=True)
+        M = M_ref.detach().clone().requires_grad_(True)
+        beta = torch.rand(2, 16, 4, device=device, requires_grad=True)
+        y = torch.randn(2, 16, 64, device=device, requires_grad=True)
+
+        X_r, M_r, b_r, y_r = (t.detach().clone().requires_grad_(True) for t in (X, M, beta, y))
+        out_f = mhc_mix_add_fused(X, M, beta, y)
+        out_r = mhc_mix_add_ref(X_r, M_r, b_r, y_r)
+        go = torch.randn_like(out_f)
+        out_f.backward(go)
+        out_r.backward(go)
+        torch.testing.assert_close(out_f, out_r, atol=1e-5, rtol=1e-5)
+        for t_f, t_r in ((X, X_r), (M, M_r), (beta, b_r), (y, y_r)):
+            assert t_f.grad is not None and t_r.grad is not None
+            torch.testing.assert_close(t_f.grad, t_r.grad, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
