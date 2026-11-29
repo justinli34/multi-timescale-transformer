@@ -333,14 +333,28 @@ class TemporalGate(nn.Module):
             self.W_gate_up = nn.Parameter(torch.empty(n_streams, gate_rank, d_model))
             nn.init.normal_(self.W_gate_down, mean=0.0, std=d_model**-0.5)
             nn.init.normal_(self.W_gate_up, mean=0.0, std=(gate_rank**-0.5) * 0.5)
-            # Spread biases across both streams (slow -> fast) and channels within each stream
-            stream_bias = (
-                torch.linspace(-1.5, 2.5, n_streams).unsqueeze(1)
-                if n_streams > 1
-                else torch.tensor([[1.0]])
-            )
-            channel_bias = torch.linspace(-1.0, 1.0, d_model).unsqueeze(0)
-            self.b_gate = nn.Parameter(stream_bias + channel_bias)
+            # Chrono / log-timescale bias init:
+            # - Stream 0 spans slow persistent half-lives (~1 to ~126 tokens, b in [-5.2, 0.0])
+            # - Remaining streams transition smoothly from medium to fast near-bypass tracks,
+            #   avoiding early-training temporal oversmoothing while keeping all channels trainable.
+            if n_streams == 1:
+                init_bias = torch.linspace(-4.5, 2.5, d_model).unsqueeze(0)
+            elif n_streams == 2:
+                init_bias = torch.stack(
+                    (torch.linspace(-5.2, 0.0, d_model), torch.linspace(2.0, 3.8, d_model)),
+                    dim=0,
+                )
+            else:
+                rows = [torch.linspace(-5.2, 0.0, d_model)]
+                for s in range(1, n_streams):
+                    frac = (s - 1) / (n_streams - 2)
+                    # Mild concave ramp so upper streams start cleanly fast (e.g. N=4 -> [-1.5,2.0], [1.0,3.2], [2.0,3.8])
+                    u = frac**0.6
+                    lo = -1.5 + 3.5 * u
+                    hi = 2.0 + 1.8 * u
+                    rows.append(torch.linspace(lo, hi, d_model))
+                init_bias = torch.stack(rows, dim=0)
+            self.b_gate = nn.Parameter(init_bias)
         else:
             raise ValueError(f"Unknown gate_mode {gate_mode!r}; expected 'scalar' or 'channel'")
 
