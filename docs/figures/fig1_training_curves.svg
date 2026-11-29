@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 295" width="760" height="295" font-family="Inter, Segoe UI, Helvetica Neue, Arial, sans-serif">
+<rect x="0" y="0" width="760" height="295" fill="#FFFFFF"/>
+<text x="58.0" y="20.0" font-size="11.0" fill="#111827" font-weight="bold" text-anchor="start">A. Validation Loss Across 2B Tokens (819k Slice)</text>
+<line x1="58.0" y1="231.3" x2="363.0" y2="231.3" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="234.8" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.40</text>
+<line x1="58.0" y1="198.0" x2="363.0" y2="198.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="201.5" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.50</text>
+<line x1="58.0" y1="164.7" x2="363.0" y2="164.7" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="168.2" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.60</text>
+<line x1="58.0" y1="131.3" x2="363.0" y2="131.3" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="134.8" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.70</text>
+<line x1="58.0" y1="98.0" x2="363.0" y2="98.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="101.5" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.80</text>
+<line x1="58.0" y1="64.7" x2="363.0" y2="64.7" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="51.0" y="68.2" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">2.90</text>
+<line x1="101.1" y1="38.0" x2="101.1" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="101.1" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">0.5B</text>
+<line x1="187.2" y1="38.0" x2="187.2" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="187.2" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">1.0B</text>
+<line x1="273.4" y1="38.0" x2="273.4" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="273.4" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">1.5B</text>
+<line x1="359.6" y1="38.0" x2="359.6" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="359.6" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">2.0B</text>
+<line x1="58.0" y1="238.0" x2="363.0" y2="238.0" stroke="#9CA3AF" stroke-width="1.10"/>
+<line x1="58.0" y1="38.0" x2="58.0" y2="238.0" stroke="#9CA3AF" stroke-width="1.10"/>
+<text x="210.5" y="271.0" font-size="9.5" fill="#4B5563" font-weight="normal" text-anchor="middle">Tokens Seen</text>
+<text x="16.0" y="138.0" font-size="9.5" fill="#4B5563" font-weight="normal" text-anchor="middle" transform="rotate(-90.0 16.0 138.0)">Validation Loss (nats)</text>
+<polyline points="60.1,46.4 71.4,70.7 82.7,90.1 94.0,102.9 105.3,114.1 116.6,123.6 127.9,131.6 139.1,140.2 150.4,147.6 161.7,153.9 173.0,160.1 184.3,166.5 195.6,172.4 206.9,178.0 218.2,184.0 229.5,188.4 240.8,192.6 252.1,197.6 263.4,201.9 274.7,205.8 286.0,210.1 297.2,212.9 308.5,216.6 319.8,219.4 331.1,222.5 342.4,224.3 353.7,226.0 359.6,226.5" fill="none" stroke="#475569" stroke-width="1.50" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,3"/>
+<circle cx="359.6" cy="226.5" r="2.4" fill="#475569" stroke="#FFFFFF" stroke-width="1.0"/>
+<polyline points="60.1,47.5 71.4,72.1 82.7,91.3 94.0,104.5 105.3,116.3 116.6,125.5 127.9,132.9 139.1,140.7 150.4,148.4 161.7,154.6 173.0,160.7 184.3,167.1 195.6,172.6 206.9,178.0 218.2,183.9 229.5,188.5 240.8,192.9 252.1,197.8 263.4,201.6 274.7,205.1 286.0,209.8 297.2,212.2 308.5,215.8 319.8,218.8 331.1,221.8 342.4,223.7 353.7,225.0" fill="none" stroke="#D97706" stroke-width="1.60" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,2"/>
+<circle cx="353.7" cy="225.0" r="2.4" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<polyline points="60.1,43.7 71.4,70.3 82.7,91.0 94.0,104.0 105.3,116.9 116.6,125.7 127.9,133.8 139.1,141.0 150.4,149.6 161.7,156.3 173.0,162.8 184.3,168.9 195.6,174.6 206.9,177.0 218.2,185.5 229.5,190.4 240.8,194.8 252.1,199.7 263.4,203.6 274.7,207.4 286.0,212.2 297.2,215.2 308.5,218.6 319.8,221.2 331.1,224.0 342.4,223.9 353.7,226.2 359.6,227.3" fill="none" stroke="#0E7490" stroke-width="1.60" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,3"/>
+<circle cx="359.6" cy="227.3" r="2.4" fill="#0E7490" stroke="#FFFFFF" stroke-width="1.0"/>
+<polyline points="60.1,49.3 71.4,74.8 82.7,93.5 94.0,106.2 105.3,118.5 116.6,128.2 127.9,135.0 139.1,143.1 150.4,150.6 161.7,157.7 173.0,163.7 184.3,170.2 195.6,175.5 206.9,181.3 218.2,187.4 229.5,191.6 240.8,196.0 252.1,200.7 263.4,205.3 274.7,208.7 286.0,213.2 297.2,216.0 308.5,219.7 319.8,222.4 331.1,225.1 342.4,226.8 353.7,228.3 359.6,229.1" fill="none" stroke="#BE123C" stroke-width="2.30" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="359.6" cy="229.1" r="3.0" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<line x1="353.7" y1="221.0" x2="345.7" y2="203.0" stroke="#D97706" stroke-width="0.90"/>
+<text x="343.7" y="194.0" font-size="7.8" fill="#D97706" font-weight="bold" text-anchor="end">MST Full best @15k</text>
+<text x="343.7" y="203.0" font-size="7.5" fill="#D97706" font-weight="normal" text-anchor="end">(spike @15.15k)</text>
+<rect x="239.0" y="42.0" width="120.0" height="68.0" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="0.90" rx="4.0" fill-opacity="0.94"/>
+<line x1="245.0" y1="56.0" x2="265.0" y2="56.0" stroke="#475569" stroke-width="1.50" stroke-dasharray="4,3"/>
+<text x="271.0" y="59.2" font-size="8.8" fill="#111827" font-weight="normal" text-anchor="start">mHC Full</text>
+<line x1="245.0" y1="71.0" x2="265.0" y2="71.0" stroke="#D97706" stroke-width="1.60" stroke-dasharray="2,2"/>
+<text x="271.0" y="74.2" font-size="8.8" fill="#111827" font-weight="normal" text-anchor="start">MST v2 Full</text>
+<line x1="245.0" y1="86.0" x2="265.0" y2="86.0" stroke="#0E7490" stroke-width="1.60" stroke-dasharray="4,3"/>
+<text x="271.0" y="89.2" font-size="8.8" fill="#111827" font-weight="normal" text-anchor="start">mHC 3:1 SWA</text>
+<line x1="245.0" y1="101.0" x2="265.0" y2="101.0" stroke="#BE123C" stroke-width="2.30"/>
+<text x="271.0" y="104.2" font-size="8.8" fill="#111827" font-weight="bold" text-anchor="start">MST v2 3:1 SWA</text>
+<text x="432.0" y="20.0" font-size="11.0" fill="#111827" font-weight="bold" text-anchor="start">B. Paired Effect of Temporal Gating (MST v2 − mHC)</text>
+<rect x="432.0" y="38.0" width="308.0" height="80.0" fill="#FEF2F2" fill-opacity="0.45"/>
+<rect x="432.0" y="118.0" width="308.0" height="120.0" fill="#ECFDF5" fill-opacity="0.45"/>
+<line x1="432.0" y1="218.0" x2="740.0" y2="218.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="425.0" y="221.5" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">-15</text>
+<line x1="432.0" y1="184.7" x2="740.0" y2="184.7" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="425.0" y="188.2" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">-10</text>
+<line x1="432.0" y1="151.3" x2="740.0" y2="151.3" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="425.0" y="154.8" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">-5</text>
+<line x1="432.0" y1="118.0" x2="740.0" y2="118.0" stroke="#9CA3AF" stroke-width="1.10"/>
+<text x="425.0" y="121.5" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">0</text>
+<line x1="432.0" y1="84.7" x2="740.0" y2="84.7" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="425.0" y="88.2" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">+5</text>
+<line x1="432.0" y1="51.3" x2="740.0" y2="51.3" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="425.0" y="54.8" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="end">+10</text>
+<line x1="475.5" y1="38.0" x2="475.5" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="475.5" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">0.5B</text>
+<line x1="562.5" y1="38.0" x2="562.5" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="562.5" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">1.0B</text>
+<line x1="649.5" y1="38.0" x2="649.5" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="649.5" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">1.5B</text>
+<line x1="736.5" y1="38.0" x2="736.5" y2="238.0" stroke="#E5E7EB" stroke-width="0.80"/>
+<text x="736.5" y="253.0" font-size="9.0" fill="#4B5563" font-weight="normal" text-anchor="middle">2.0B</text>
+<line x1="432.0" y1="238.0" x2="740.0" y2="238.0" stroke="#9CA3AF" stroke-width="1.10"/>
+<line x1="432.0" y1="38.0" x2="432.0" y2="238.0" stroke="#9CA3AF" stroke-width="1.10"/>
+<text x="586.0" y="271.0" font-size="9.5" fill="#4B5563" font-weight="normal" text-anchor="middle">Tokens Seen</text>
+<text x="388.0" y="138.0" font-size="9.5" fill="#4B5563" font-weight="normal" text-anchor="middle" transform="rotate(-90.0 388.0 138.0)">Δ Val Loss (milli-nats)</text>
+<text x="439.0" y="51.0" font-size="8.2" fill="#991B1B" font-weight="normal" text-anchor="start">mHC better (Δ &gt; 0)</text>
+<text x="439.0" y="232.0" font-size="8.2" fill="#065F46" font-weight="normal" text-anchor="start">MST v2 better (Δ &lt; 0)</text>
+<polyline points="434.1,140.1 445.5,146.7 456.9,143.3 468.3,149.7 479.7,163.1 491.1,156.3 502.5,144.1 513.9,127.9 525.3,134.1 536.7,131.1 548.2,130.2 559.6,131.1 571.0,121.1 582.4,117.1 593.8,115.9 605.2,119.5 616.6,124.4 628.0,120.5 639.4,112.3 650.8,103.5 662.2,110.5 673.6,103.1 685.0,102.0 696.4,107.4 707.8,104.5 719.2,106.3 730.6,98.3" fill="none" stroke="#D97706" stroke-width="1.90" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
+<polyline points="434.1,229.1 445.5,208.1 456.9,167.7 468.3,163.2 479.7,149.9 491.1,167.5 502.5,142.5 513.9,160.3 525.3,137.5 536.7,146.5 548.2,135.9 559.6,144.7 571.0,136.9 582.4,203.8 593.8,156.5 605.2,143.3 616.6,143.1 628.0,136.6 639.4,151.9 650.8,144.3 662.2,137.9 673.6,134.3 685.0,138.3 696.4,140.6 707.8,139.7 719.2,176.1 730.6,160.1 736.5,153.9" fill="none" stroke="#BE123C" stroke-width="2.40" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="434.1" cy="140.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="445.5" cy="146.7" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="456.9" cy="143.3" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="468.3" cy="149.7" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="479.7" cy="163.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="491.1" cy="156.3" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="502.5" cy="144.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="513.9" cy="127.9" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="525.3" cy="134.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="536.7" cy="131.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="548.2" cy="130.2" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="559.6" cy="131.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="571.0" cy="121.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="582.4" cy="117.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="593.8" cy="115.9" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="605.2" cy="119.5" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="616.6" cy="124.4" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="628.0" cy="120.5" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="639.4" cy="112.3" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="650.8" cy="103.5" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="662.2" cy="110.5" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="673.6" cy="103.1" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="685.0" cy="102.0" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="696.4" cy="107.4" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="707.8" cy="104.5" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="719.2" cy="106.3" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="730.6" cy="98.3" r="2.2" fill="#D97706" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="434.1" cy="229.1" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="445.5" cy="208.1" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="456.9" cy="167.7" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="468.3" cy="163.2" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="479.7" cy="149.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="491.1" cy="167.5" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="502.5" cy="142.5" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="513.9" cy="160.3" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="525.3" cy="137.5" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="536.7" cy="146.5" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="548.2" cy="135.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="559.6" cy="144.7" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="571.0" cy="136.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="582.4" cy="203.8" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="593.8" cy="156.5" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="605.2" cy="143.3" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="616.6" cy="143.1" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="628.0" cy="136.6" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="639.4" cy="151.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="650.8" cy="144.3" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="662.2" cy="137.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="673.6" cy="134.3" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="685.0" cy="138.3" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="696.4" cy="140.6" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="707.8" cy="139.7" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="719.2" cy="176.1" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="730.6" cy="160.1" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<circle cx="736.5" cy="153.9" r="2.5" fill="#BE123C" stroke="#FFFFFF" stroke-width="1.0"/>
+<text x="728.6" y="90.3" font-size="8.2" fill="#D97706" font-weight="bold" text-anchor="end">+3.0 mnat @15k</text>
+<text x="734.0" y="231.0" font-size="8.2" fill="#BE123C" font-weight="bold" text-anchor="end">−5.4 mnat @2.0B (31/31 wins)</text>
+<rect x="608.0" y="41.0" width="128.0" height="36.0" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="0.90" rx="4.0" fill-opacity="0.94"/>
+<line x1="614.0" y1="53.0" x2="634.0" y2="53.0" stroke="#D97706" stroke-width="1.90" stroke-dasharray="4,2"/>
+<text x="640.0" y="56.0" font-size="8.8" fill="#111827" font-weight="normal" text-anchor="start">Full Attention</text>
+<line x1="614.0" y1="68.0" x2="634.0" y2="68.0" stroke="#BE123C" stroke-width="2.40"/>
+<text x="640.0" y="71.0" font-size="8.8" fill="#111827" font-weight="bold" text-anchor="start">3:1 SWA (W=512)</text>
+</svg>

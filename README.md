@@ -161,6 +161,66 @@ uv run compare-runs checkpoints/baseline_1stream_mix5b_2b/metrics.jsonl checkpoi
 
 ---
 
+## v2 4k Context 2×2 Experiments (Full Attention vs. 3:1 SWA)
+
+See [docs/writeup.pdf](docs/writeup.pdf) ([docs/writeup.typ](docs/writeup.typ)) for the full writeup, tables, and figures. All four 4k runs (`131,072 tok/step × 15,260 steps = 2.000B tokens`, `lr=1e-3`, `readout_mode=linear`) were launched on Modal `4×H100` from commit `0150153`:
+
+```bash
+# 1) mHC Full Attention (125.37M params)
+uv run modal-run --app mst-mhc-4k --gpu H100:4 --detach -- train \
+  --seq-len 4096 --batch-size 8 --grad-accum 1 --eval-batches 25 --save-every 2000 \
+  --lr 1e-3 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b \
+  --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_full_4k_2b \
+  --recurrent-layers none --readout-mode linear --steps 15260 --warmup-steps 400 --resume-hf
+
+# 2) MST v2 Full Attention (125.15M params; per-channel rank-64, Chrono init, EOT reset, learned s_init)
+uv run modal-run --app mst-v2-4k --gpu H100:4 --detach -- train \
+  --seq-len 4096 --batch-size 8 --grad-accum 1 --eval-batches 25 --save-every 2000 \
+  --lr 1e-3 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b \
+  --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mst_v2_full_4k_2b \
+  --d-ff 1968 --recurrent-layers 2,3,4,5,6 --gate-mode channel --gate-rank 64 \
+  --learned-init-state --reset-on-eot --readout-mode linear --steps 15260 --warmup-steps 400 --resume-hf
+
+# 3) mHC 3:1 SWA (W=512, global every 4th layer, 125.37M params)
+uv run modal-run --app mst-mhc-swa-4k --gpu H100:4 --detach -- train \
+  --seq-len 4096 --batch-size 8 --grad-accum 1 --eval-batches 25 --save-every 2000 \
+  --lr 1e-3 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b \
+  --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mhc_swa3to1_4k_2b \
+  --recurrent-layers none --readout-mode linear --swa-window 512 --swa-full-every 4 \
+  --steps 15260 --warmup-steps 400 --resume-hf
+
+# 4) MST v2 3:1 SWA (W=512, global every 4th layer, 125.15M params)
+uv run modal-run --app mst-v2-swa-4k --gpu H100:4 --detach -- train \
+  --seq-len 4096 --batch-size 8 --grad-accum 1 --eval-batches 25 --save-every 2000 \
+  --lr 1e-3 --data-dir /vol/data --hf-data-repo justinli34/mst-data --hf-data-subdir mix-5b \
+  --hf-repo justinli34/mst-runs --checkpoint-dir /vol/ckpts/mst_v2_swa3to1_4k_2b \
+  --d-ff 1968 --recurrent-layers 2,3,4,5,6 --gate-mode channel --gate-rank 64 \
+  --learned-init-state --reset-on-eot --readout-mode linear --swa-window 512 --swa-full-every 4 \
+  --steps 15260 --warmup-steps 400 --resume-hf
+```
+
+### Evaluation & Writeup Reproduction
+
+```bash
+# Compare training logs (wall time, tok/s, spikes, step-by-step 819k val loss)
+uv run python scripts/analyze_logs.py \
+  checkpoints/mhc_full_4k_2b checkpoints/mst_v2_full_4k_2b \
+  checkpoints/mhc_swa3to1_4k_2b checkpoints/mst_v2_swa3to1_4k_2b
+
+# Full 9.81M validation eval + paired t-tests + 8k/16k extrapolation + 2x1536 ICL copy + gate ablations
+uv run python scripts/eval_suite.py \
+  --val-path data/mix-5b/val.bin \
+  --checkpoints checkpoints/mhc_swa3to1_4k_2b/best.pt checkpoints/mst_v2_swa3to1_4k_2b/best.pt \
+  --seq-len 4096 --extrap-lengths 8192 16384 --icl-copy --gate-ablations \
+  --out eval_swa_results.json
+
+# Regenerate vector figures and recompile the Typst writeup
+uv run python scripts/generate_figures.py
+typst compile docs/writeup.typ docs/writeup.pdf
+```
+
+---
+
 ## Local Smoke Test, Unit Tests & Profiling
 
 ```bash
