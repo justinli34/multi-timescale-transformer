@@ -25,7 +25,7 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -33,7 +33,7 @@ import torch.nn.functional as F
 
 from multi_timescale_transformer import TokenDataset, get_tokenizer, load_checkpoint
 from multi_timescale_transformer.kernels import mhc_mix_add_fused
-from multi_timescale_transformer.transformer import MultiStreamTransformer, precompute_rope
+from multi_timescale_transformer.transformer import MultiStreamLayer, MultiStreamTransformer, precompute_rope
 
 DOC_BUCKET_EDGES: tuple[tuple[int, int], ...] = (
     (0, 32),
@@ -256,7 +256,8 @@ def measure_gates_and_ablations(
                 X = model.token_embeddings(inputs).unsqueeze(2).expand(-1, -1, model.n_streams, -1)
                 cos = model.rope_cos[:, :, :seq_len, :].to(X.dtype)
                 sin = model.rope_sin[:, :, :seq_len, :].to(X.dtype)
-                for li, layer in enumerate(model.layers):
+                for li, raw_layer in enumerate(model.layers):
+                    layer = cast(MultiStreamLayer, raw_layer)
                     if layer.temporal_gate is not None:
                         wr, bt, M = layer.attn_hc.route(X)
                         u = (X * wr.unsqueeze(-1)).sum(dim=-2)
@@ -309,25 +310,28 @@ def measure_gates_and_ablations(
 
             orig_cg: dict[int, Any] = {}
             for li in rec_layers:
-                tg = model.layers[li].temporal_gate
+                tg = cast(MultiStreamLayer, model.layers[li]).temporal_gate
                 assert tg is not None
                 orig_cg[li] = tg._compute_gates
                 cm_t = (ch_sum[li] / n_tok).view(1, 1, model.n_streams, gate_dim)
-                tg._compute_gates = lambda X, cmt=cm_t: cmt.to(X.dtype).expand(X.size(0), X.size(1), -1, -1)  # type: ignore[method-assign]
+                tg._compute_gates = cast(
+                    Any, lambda X, cmt=cm_t: cmt.to(X.dtype).expand(X.size(0), X.size(1), -1, -1)
+                )
             static_l = eval_slice()
 
             for li in rec_layers:
-                tg = model.layers[li].temporal_gate
+                tg = cast(MultiStreamLayer, model.layers[li]).temporal_gate
                 assert tg is not None
-                tg._compute_gates = lambda X, gd=gate_dim: torch.ones(  # type: ignore[method-assign]
-                    (X.size(0), X.size(1), X.size(2), gd), device=X.device, dtype=X.dtype
+                tg._compute_gates = cast(
+                    Any,
+                    lambda X, gd=gate_dim: torch.ones((X.size(0), X.size(1), X.size(2), gd), device=X.device, dtype=X.dtype),
                 )
             bypass_l = eval_slice()
 
             for li, fn in orig_cg.items():
-                tg = model.layers[li].temporal_gate
+                tg = cast(MultiStreamLayer, model.layers[li]).temporal_gate
                 assert tg is not None
-                tg._compute_gates = fn  # type: ignore[method-assign]
+                tg._compute_gates = fn
 
         gate_ablations = {
             "normal": round(norm_l, 6),
